@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dental-model-builder"
+version = "0.1.0"
+description = "Geometry-first desktop tool for turning dental scan STLs into printable full-base models"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy>=1.26",
+  "scipy>=1.12",
+  "trimesh>=4.4",
+  "networkx>=3.2",
+  "shapely>=2.1",
+  "mapbox-earcut>=1.0.3",
+  "manifold3d>=3.5",
+  "meshlib==3.2.0.75",
+  "PySide6>=6.7",
+  "pyvista>=0.44",
+  "pyvistaqt>=0.11",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0"]
+
+[project.scripts]
+dental-model-builder = "dental_model_builder.gui:main"
+dental-model-cli = "dental_model_builder.cli:main"
+dental-model-regression = "dental_model_builder.regression:main"
+
+[project.gui-scripts]
+dental-model = "dental_model_builder.gui:main"
+
+[tool.setuptools.packages.find]
+include = ["dental_model_builder*", "experiments*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+

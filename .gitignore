@@ -1,0 +1,31 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+dist/
+build/
+*.egg-info/
+output/
+
+.runtime-cache/
+Dental Library/
+Batch reports/
+
+# Only source and distribution files belong in the public repository.
+/*
+!/.gitignore
+!/README.md
+!/pyproject.toml
+!/run_app.ps1
+!/.github/
+!/dental_model_builder/
+!/experiments/
+!/tests/
+*.stl
+*.ply
+*.vtk
+*.npz
+*.dmb
+*.sqlite*
+*.png
+*.jpg

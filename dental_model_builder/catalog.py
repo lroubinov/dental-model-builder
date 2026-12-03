@@ -1,0 +1,259 @@
+"""Local model metadata and verified STL archives."""
+
+from contextlib import closing
+from datetime import datetime
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+from shutil import copyfile
+import sqlite3
+from tempfile import NamedTemporaryFile
+
+
+def data_root():
+    override = os.environ.get("DENTAL_MODEL_DATA")
+    if override:
+        return Path(override).resolve()
+    local = os.environ.get("LOCALAPPDATA")
+    return Path(local) / "DentalModelBuilder" if local else legacy_data_root()
+
+
+def legacy_data_root():
+    return Path(__file__).resolve().parents[1] / "Dental Library"
+
+
+def copy_legacy_catalog(destination, *, legacy=None):
+    """Copy an earlier workspace catalog once, preserving its row IDs."""
+    legacy = legacy_data_root() if legacy is None else Path(legacy)
+    destination = Path(destination)
+    if legacy.resolve() == destination.resolve() or not legacy.is_dir():
+        return False
+    migrated_watch = False
+    for filename in ("catalog.sqlite3", "watch.sqlite3"):
+        source = legacy / filename
+        target = destination / filename
+        if not source.is_file() or target.exists():
+            continue
+        destination.mkdir(parents=True, exist_ok=True)
+        if filename == "catalog.sqlite3":
+            backups = destination / "archives"
+            backups.mkdir(exist_ok=True)
+            for archive in (legacy / "archives").glob("*.dmb"):
+                if not (backups / archive.name).exists():
+                    with NamedTemporaryFile(dir=backups, delete=False) as temporary:
+                        path = Path(temporary.name)
+                    try:
+                        copyfile(archive, path)
+                        path.replace(backups / archive.name)
+                    finally:
+                        path.unlink(missing_ok=True)
+        with NamedTemporaryFile(dir=destination, delete=False) as temporary:
+            path = Path(temporary.name)
+        try:
+            with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(path)) as copied:
+                original.backup(copied)
+            path.replace(target)
+        finally:
+            path.unlink(missing_ok=True)
+        migrated_watch |= filename == "watch.sqlite3"
+    return migrated_watch
+
+
+def filter_models(models, query, jaw=None, clinic=None):
+    terms = query.casefold().split()
+    visible = []
+    for row in models:
+        if jaw is not None and row["jaw"] != jaw:
+            continue
+        if clinic is not None and (row.get("clinic") or "").casefold() != clinic.casefold():
+            continue
+        fields = [row.get(key) or "" for key in ("patient", "clinic", "scan_date", "processed_at", "filename", "model_type", "jaw")]
+        fields.append({"upper": "עליונה עליון", "lower": "תחתונה תחתון"}.get(row["jaw"], ""))
+        searchable = " ".join(fields).casefold()
+        if all(term in searchable for term in terms):
+            visible.append(row)
+    return visible
+
+
+def scan_details(source, watch_root=None):
+    source = Path(source)
+    clinic = None
+    if watch_root is not None:
+        relative = source.resolve().relative_to(Path(watch_root).resolve())
+        if len(relative.parts) > 1:
+            clinic = relative.parts[0]
+    name = source.stem
+    jaw_match = re.search(r"(?:^|[ _-])(upper|lower)[ _-]*jaw$", name, re.IGNORECASE)
+    jaw = jaw_match[1].lower() if jaw_match else None
+    if jaw_match:
+        name = name[:jaw_match.start()]
+    date = None
+    match = re.search(r"(?<!\d)(20\d{12}|20\d{6}|20\d{2}-\d{2}-\d{2})(?!\d)", name)
+    if match:
+        formats = {14: "%Y%m%d%H%M%S", 8: "%Y%m%d", 10: "%Y-%m-%d"}
+        try:
+            date = datetime.strptime(match[0], formats[len(match[0])]).date().isoformat()
+        except ValueError:
+            pass
+        else:
+            name = name[:match.start()] + " " + name[match.end():]
+    return " ".join(name.replace("_", " ").split()).strip(" -"), date, jaw, clinic
+
+
+def local_scan_date():
+    return datetime.now().astimezone().date().isoformat()
+
+
+def file_arrival_date(source):
+    """Use the filesystem creation date when the watcher did not see the file arrive."""
+    try:
+        stat = Path(source).stat()
+    except OSError:
+        return local_scan_date()
+    created = getattr(stat, "st_birthtime", None)
+    if created is None and os.name == "nt":
+        created = stat.st_ctime
+    return datetime.fromtimestamp(created).date().isoformat() if created is not None else local_scan_date()
+
+
+def validate_final_stl(source, model_type=None):
+    import trimesh
+
+    return validate_final_mesh(trimesh.load_mesh(source, file_type="stl"), model_type)
+
+
+def validate_final_mesh(mesh, model_type=None):
+    if not mesh.is_volume or mesh.body_count != 1:
+        raise ValueError("The saved STL is not one closed volume.")
+    if model_type == "Hollow":
+        from experiments.approved_base_hollow import verify_exported_opening
+
+        verify_exported_opening(mesh)
+    return mesh
+
+
+class Catalog:
+    def __init__(self, root=None):
+        self.root = Path(root) if root is not None else data_root()
+
+    def _connect(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(self.root / "catalog.sqlite3", timeout=15)
+        db.row_factory = sqlite3.Row
+        db.execute("""CREATE TABLE IF NOT EXISTS models (
+            id INTEGER PRIMARY KEY, source TEXT NOT NULL, patient TEXT NOT NULL, scan_date TEXT,
+            jaw TEXT, clinic TEXT, processed_at TEXT NOT NULL, model_type TEXT, filename TEXT NOT NULL,
+            digest TEXT NOT NULL, raw_size INTEGER NOT NULL, packed_size INTEGER NOT NULL,
+            UNIQUE(source, digest)
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS model_engraving (
+            model_id INTEGER PRIMARY KEY, geometry TEXT NOT NULL
+        )""")
+        return db
+
+    def archive(self, item, stl, watch_root=None, *, verified=False):
+        from io import BytesIO
+        import lzma
+
+        from .stl_archive import pack_stl, unpack_stl
+
+        raw = Path(stl).read_bytes()
+        if not verified:
+            validate_final_stl(BytesIO(raw), item.model_type)
+        digest = sha256(raw).hexdigest()
+        folder = self.root / "archives"
+        folder.mkdir(parents=True, exist_ok=True)
+        destination = folder / f"{digest}.dmb"
+        try:
+            intact = destination.exists() and sha256(unpack_stl(destination.read_bytes())).hexdigest() == digest
+        except (FileNotFoundError, ValueError, lzma.LZMAError, IndexError):
+            intact = False
+        packed = None if intact else pack_stl(raw)
+        if packed is not None and unpack_stl(packed) != raw:
+            raise ValueError("The archived STL could not be restored exactly.")
+        source = str(Path(item.source).resolve())
+        if watch_root is None:
+            from .folder_watch import WatchQueue
+
+            config = WatchQueue(self.root).configuration()
+            if config and Path(source).is_relative_to(config[0]):
+                watch_root = config[0]
+        patient, _, jaw, clinic = scan_details(source, watch_root)
+        date = item.arrival_date
+        if date is None and watch_root is not None:
+            from .folder_watch import WatchQueue
+
+            date = WatchQueue(self.root).arrival_date(watch_root, source)
+        date = date or file_arrival_date(source)
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if not intact or not destination.exists():
+                if packed is None:
+                    packed = pack_stl(raw)
+                    if unpack_stl(packed) != raw:
+                        raise ValueError("The archived STL could not be restored exactly.")
+                with NamedTemporaryFile(dir=folder, delete=False) as temporary:
+                    temporary_path = Path(temporary.name)
+                    temporary.write(packed)
+                try:
+                    temporary_path.replace(destination)
+                finally:
+                    temporary_path.unlink(missing_ok=True)
+            size = destination.stat().st_size
+            db.execute("""INSERT OR IGNORE INTO models
+                (source, patient, scan_date, jaw, clinic, processed_at, model_type, filename, digest, raw_size, packed_size)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (source, patient, date, jaw, clinic, datetime.now().astimezone().isoformat(timespec="seconds"),
+                 item.model_type, Path(stl).name, digest, len(raw), size))
+            model_id = db.execute("SELECT id FROM models WHERE source=? AND digest=?", (source, digest)).fetchone()[0]
+            if geometry := getattr(item, "engraving_geometry", None):
+                db.execute("""INSERT INTO model_engraving (model_id, geometry) VALUES (?, ?)
+                    ON CONFLICT(model_id) DO UPDATE SET geometry=excluded.geometry""",
+                    (model_id, json.dumps(geometry)))
+            return model_id
+
+    def delete(self, model):
+        digest = model["digest"]
+        if not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise ValueError("Invalid backup identifier.")
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            deleted = db.execute("DELETE FROM models WHERE id=? AND source=? AND digest=?",
+                                 (model["id"], model["source"], digest)).rowcount
+            if not deleted:
+                return
+            db.execute("DELETE FROM model_engraving WHERE model_id=?", (model["id"],))
+            db.commit()
+            # A concurrent archive may have registered the same STL since commit.
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM models WHERE digest=? LIMIT 1", (digest,)).fetchone():
+                (self.root / "archives" / f"{digest}.dmb").unlink(missing_ok=True)
+
+    def models(self):
+        with closing(self._connect()) as db:
+            return [dict(row) for row in db.execute("""SELECT models.*, model_engraving.geometry AS engraving_geometry
+                FROM models LEFT JOIN model_engraving ON models.id = model_engraving.model_id ORDER BY models.id DESC""")]
+
+    def update(self, model_id, patient, scan_date, jaw, clinic):
+        if scan_date:
+            scan_date = datetime.strptime(scan_date, "%Y-%m-%d").date().isoformat()
+        if jaw not in {None, "upper", "lower"}:
+            raise ValueError("Choose Upper or Lower jaw.")
+        with closing(self._connect()) as db, db:
+            db.execute("UPDATE models SET patient=?, scan_date=?, jaw=?, clinic=? WHERE id=?",
+                       (patient.strip(), scan_date, jaw, clinic.strip() or None, model_id))
+
+    def read_stl(self, model):
+        from .stl_archive import unpack_stl
+
+        raw = unpack_stl((self.root / "archives" / f"{model['digest']}.dmb").read_bytes())
+        if sha256(raw).hexdigest() != model["digest"]:
+            raise ValueError("The backup failed its integrity check.")
+        return raw
+
+    def restore(self, model, path):
+        raw = self.read_stl(model)
+        with Path(path).open("xb") as output:
+            output.write(raw)
