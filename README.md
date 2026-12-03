@@ -15,15 +15,18 @@ A Windows desktop application for creating solid, hollow and horseshoe dental mo
 - CLI for repeatable batch tests
 
 The desktop application also supports engraving, batch review, catalog backups and local gingival margin edits.
-Automatic tooth-guided cuts require a separate configured DentalModelSeg runtime, weights and compatible GPU runtime for GPU recognition.
-The public source distribution does not bundle these components or clinical data.
+On Windows with 64-bit Python 3.13, the first tooth-guided build automatically installs DentalModelSeg,
+its dependencies and verified model weights under the local application data directory. Allow several GB
+for the download and installation. Later builds and application updates reuse that environment.
+An existing project runtime or an explicit `DENTALMODELSEG_HOME` takes priority.
 
 ## Download and updates on Windows
 
 Tagged releases build a per-user Windows installer. Open **File → הורדת גרסה עדכנית** to visit Releases.
 Install 64-bit Python 3.13 with the Python launcher, then run `DentalModelBuilder-Setup.exe` with
 Internet access to install the dependencies. Run a newer release's installer to update the Start Menu shortcut.
-Configure DentalModelSeg separately for automatic tooth recognition.
+Select tooth-based trimming and create a model to start recognition setup. A supported NVIDIA GPU and
+driver are required for GPU mode. CPU mode is available on other machines.
 
 Install Python 3.13 (64-bit), download the source ZIP from GitHub, extract it and run
 `run_app.ps1` in PowerShell. With Git installed, clone the repository instead,
@@ -161,11 +164,9 @@ higher-detail scan proxy and can retry with a rotated scan on the GPU.
 A gap the retries cannot confirm is protected in the proposed cut and
 flagged for review.
 
-The recognition environment is expected under `.runtime-cache/DentalModelSeg`
-with its Python environment and `dentalmodelseg-official.pt`. Set
-`DENTALMODELSEG_HOME` to select another runtime-cache directory. CPU is the
-default. The GPU checkbox selects the local Pascal build under
-`pytorch3d-pascal-src/pytorch3d-0.7.9` in the same runtime directory.
+The managed recognition runtime is shared across installed versions. Existing source installations
+can keep their `.runtime-cache/DentalModelSeg` environment. Set `DENTALMODELSEG_HOME` to select another
+runtime-cache directory. GPU mode uses the local Pascal build when present, otherwise the installed Windows wheel.
 Horseshoe uses the plane-cut workflow.
 
 Pass a saved DentalModelSeg prediction VTK with the `DentalModelSegLabel` point

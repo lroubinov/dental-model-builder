@@ -30,16 +30,18 @@ from experiments.level_upper_jaw_example import partial_rotation
 
 def saved_prediction(scan, use_gpu, progress, *, face_limit=DEFAULT_TOOTH_FACE_LIMIT, gpu_worker=None,
                      cache_only=False):
-    default_root = Path(__file__).resolve().parents[1] / ".runtime-cache"
-    root = Path(os.environ.get("DENTALMODELSEG_HOME") or default_root).resolve()
+    from .recognition_setup import ensure_runtime, runtime_root
+    root = runtime_root()
     runtime = root / "DentalModelSeg"
     python = runtime / "Scripts" / "python.exe"
     model = runtime / "dentalmodelseg-official.pt"
     worker = Path(__file__).with_name("_tooth_inference.py")
     runner = worker.with_name("_tooth_gpu_inference.py") if use_gpu else worker
     gpu_source = root / "pytorch3d-pascal-src" / "pytorch3d-0.7.9"
-    if not model.is_file():
-        raise ModelBuildError("DentalModelSeg is not configured for this installation. Choose a plane cut or configure the local recognition environment.")
+    if not cache_only:
+        ensure_runtime(root, progress)
+    elif not model.is_file():
+        raise ModelBuildError("No saved tooth recognition is available for this installation.")
 
     cache = root / "tooth-predictions"
     model_stat = model.stat()
@@ -69,8 +71,6 @@ def saved_prediction(scan, use_gpu, progress, *, face_limit=DEFAULT_TOOTH_FACE_L
         )
     if not python.is_file():
         raise ModelBuildError("DentalModelSeg is not configured for this installation. Choose a plane cut or configure the local recognition environment.")
-    if use_gpu and not list((gpu_source / "pytorch3d").glob("_C*.pyd")):
-        raise ModelBuildError("The local GPU extension is unavailable. Switch off GPU recognition to use the CPU.")
     cache.mkdir(parents=True, exist_ok=True)
 
     device = "cuda:0" if use_gpu else "cpu"
@@ -86,7 +86,7 @@ def saved_prediction(scan, use_gpu, progress, *, face_limit=DEFAULT_TOOTH_FACE_L
         proxy.save(input_path)
         env = dict(os.environ, MPLCONFIGDIR=str(cache), MLFLOW_DISABLE_AGENT_HINT="1")
         env.pop("PYTHONPATH", None)
-        if use_gpu:
+        if use_gpu and any((gpu_source / "pytorch3d").glob("_C*.pyd")):
             env["PYTHONPATH"] = str(gpu_source)
         command = [
             str(python), str(runner), "--surf", str(input_path), "--model", str(model),

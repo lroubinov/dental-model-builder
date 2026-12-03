@@ -15,6 +15,14 @@ jobs:
           python-version: '3.13'
       - run: python -m pip install ".[test]"
       - run: python -m pytest -q
+      - name: Verify first-time tooth recognition installation on Windows
+        if: startsWith(github.ref, 'refs/tags/v')
+        timeout-minutes: 35
+        shell: pwsh
+        run: |
+          python -c "from pathlib import Path; import os; from dental_model_builder.recognition_setup import ensure_runtime; ensure_runtime(Path(os.environ['RUNNER_TEMP'])/'recognition', lambda msg, _: print(msg, flush=True))"
+          if ($LASTEXITCODE -ne 0) { Get-Content "$env:RUNNER_TEMP\recognition\setup.log" -Tail 70; exit 1 }
+          & "$env:RUNNER_TEMP\recognition\DentalModelSeg\Scripts\python.exe" dental_model_builder/_tooth_inference.py --help
       - run: python -m pip wheel . --no-deps -w dist
       - name: Build Windows Setup
         shell: pwsh
