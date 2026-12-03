@@ -76,7 +76,8 @@ def ensure_runtime(root, progress):
                      "torch==2.11.0+cu126", "torchvision==0.26.0+cu126"])
                 progress("Installing ShapeAXI and PyTorch3D for Windows", 38)
                 run([*pip, WHEEL, "shapeaxi==2.0.3", "monai==1.5.2", "setuptools==78.1.0"])
-                run([str(python), "-c", "from pytorch3d import _C; from shapeaxi import dental_model_seg"])
+                # Loading torch first registers its Windows DLLs before PyTorch3D loads.
+                run([str(python), "-c", "import torch; from pytorch3d import _C; from shapeaxi import dental_model_seg"])
                 progress("Downloading and checking DentalModelSeg weights", 39)
                 with urlopen(WEIGHTS, timeout=90) as response, partial.open("wb") as target:
                     shutil.copyfileobj(response, target)
