@@ -1,10 +1,12 @@
 """Close small scan holes and join a full-width base to the trimmed upper jaw."""
 
 import argparse
+from functools import partial
 from pathlib import Path
 
 import numpy as np
 import pyvista as pv
+from scipy.ndimage import gaussian_filter1d
 from scipy.optimize import isotonic_regression
 from scipy.spatial import cKDTree
 from shapely import buffer, distance, get_parts, intersects_xy, linestrings, make_valid, points, union_all
@@ -262,10 +264,59 @@ def shorten_front_outline(footprint, rim):
     return result
 
 
+def smooth_wall_outline(footprint):
+    """Bridge narrow grooves before extending the contour down the entire wall."""
+    # A rolling circle on the outside replaces small inward notches with arcs.
+    # Limit the lateral growth so a deep notch or a tight arch stays recognizable.
+    rounded = footprint.buffer(2.0, quad_segs=16).buffer(-2.0, quad_segs=16)
+    limited = rounded.intersection(footprint.buffer(0.65))
+    candidate = limited.buffer(0.015).simplify(0.01)
+    if (candidate.geom_type == "Polygon" and candidate.is_valid and not candidate.interiors
+            and candidate.covers(footprint)):
+        rounded = candidate
+    else:
+        rounded = footprint
+
+    # Closing fills grooves but preserves sharp outward crests. Smooth in
+    # millimetres around the entire closed contour, including across its seam.
+    ring = np.asarray(rounded.exterior.coords)
+    arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(ring, axis=0), axis=1))]
+    count = max(12, int(np.ceil(arc[-1] / 0.25)))
+    step = arc[-1] / count
+    positions = step * np.arange(count)
+    samples = np.column_stack([np.interp(positions, arc, axis) for axis in ring.T])
+    limit = footprint.buffer(0.68)
+    required = points(np.asarray(footprint.exterior.coords))
+    for width in (1.5, 1.0, 0.65, 0.35):
+        xy = gaussian_filter1d(samples, width / step, axis=0, mode="wrap")
+        curve = Polygon(xy)
+        if not curve.is_valid:
+            continue
+        offset = float(np.max(distance(required, curve))) + 0.015
+        if offset > 0.68:
+            continue
+        wall = curve.buffer(offset).simplify(0.003)
+        if not limit.covers(wall):
+            wall = wall.intersection(limit)
+        if wall.geom_type == "Polygon" and not wall.interiors and wall.covers(footprint):
+            return wall
+    return rounded
+
+
 def build_solid(
     scan, *, base_height=4.0, model_height=None, shorten_front=True, steeper_front=False,
     footprint_padding=0.0, protected_surface=None,
 ):
+    build = prepare_solid_base(scan, base_height=base_height, model_height=model_height,
+                               shorten_front=shorten_front, steeper_front=steeper_front,
+                               protected_surface=protected_surface)
+    return build(footprint_padding)
+
+
+def prepare_solid_base(
+    scan, *, base_height, model_height, shorten_front=True, steeper_front=False, protected_surface=None,
+):
+    """Prepare the scan and footprint once for both normal and widened bases."""
     scan = scan.copy()
     loops = scan_boundaries(scan)
     clipped_scan = clip_rear_fold(scan, loops)
@@ -302,10 +353,11 @@ def build_solid(
         raise ValueError("The proposed base does not cover the scan silhouette.")
 
     z_rim = np.asarray(scan.vertices)[rim, 2]
+    rim_index = cKDTree(rim_xy)
 
     def transition(outline):
         xy = np.asarray(outline.exterior.coords[:-1])
-        setback, nearest = cKDTree(rim_xy).query(xy)
+        setback, nearest = rim_index.query(xy)
         heights = z_rim[nearest] - np.maximum(1.30, 1.2 * setback)
         heights = 0.15 * np.roll(heights, 1) + 0.7 * heights + 0.15 * np.roll(heights, -1)
         return xy, nearest, setback, heights
@@ -314,7 +366,21 @@ def build_solid(
     bottom_z = float(min(z_rim.min() - base_height, shoulder_z.min() - 0.8))
     if shorten_front:
         footprint = shorten_front_outline(footprint, inner)
-        outer_xy, nearest, setback, shoulder_z = transition(footprint)
+    footprint = smooth_wall_outline(footprint)
+    outer_xy, nearest, setback, shoulder_z = transition(footprint)
+    bottom_z = min(bottom_z, shoulder_z.min() - 0.8)
+    return partial(
+        _build_solid_from_outline, scan, rim, rim_xy, z_rim, hole_faces, protected,
+        review_openings, footprint, (outer_xy, nearest, setback, shoulder_z), bottom_z,
+        model_height, steeper_front, transition,
+    )
+
+
+def _build_solid_from_outline(
+    scan, rim, rim_xy, z_rim, hole_faces, protected, review_openings, footprint,
+    wall_outline, bottom_z, model_height, steeper_front, transition, footprint_padding,
+):
+    outer_xy, nearest, setback, shoulder_z = wall_outline
     if footprint_padding:
         footprint = footprint.buffer(footprint_padding).simplify(0.025)
         outer_xy, nearest, setback, shoulder_z = transition(footprint)

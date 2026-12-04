@@ -476,6 +476,8 @@ def delete_printable_faces(mesh, selected):
     candidate.metadata["printable_open_draft"] = True
     candidate.metadata["marked_faces_requested"] = count
     candidate.metadata["marked_faces_applied"] = count
+    if len(_boundary_edges(candidate)):
+        return candidate
     if candidate.is_volume and candidate.body_count == 1 and np.isclose(
         candidate.bounds[0, 2], mesh.bounds[0, 2], atol=1e-5, rtol=0,
     ):
@@ -495,7 +497,7 @@ def delete_printable_faces(mesh, selected):
 
 def find_printable_holes(mesh):
     """Return unambiguous open-edge loops and the count of remaining open edges."""
-    edges = mesh.edges_unique[np.bincount(mesh.edges_unique_inverse) == 1]
+    edges = _boundary_edges(mesh)
     degrees = np.bincount(edges.ravel(), minlength=len(mesh.vertices))
     loops = [ring for ring in _boundary_loops(mesh, edges=edges) if np.all(degrees[ring] == 2)]
     return loops, len(edges) - sum(map(len, loops))
@@ -643,6 +645,39 @@ def repair_rim_band(mesh, rings, expected, *, hollow, flat):
     raise CutClosureError("The local cut boundary could not be rebuilt within 0.45 mm.")
 
 
+def fill_selected_openings(mesh, groups, *, hollow=False, flat=False):
+    if len(groups) == 1:
+        return fill_printable_holes(mesh, groups[0], hollow=hollow, flat=flat)
+    loops, unresolved = find_printable_holes(mesh)
+    if all(len(group) == 1 for group in groups):
+        rings = [group[0] for group in groups]
+        if all(len(ring) < 128 and any(np.array_equal(ring, loop) for loop in loops) for ring in rings):
+            expected = sum(map(len, loops)) + unresolved - sum(map(len, rings))
+            try:
+                return finish_hole_group(mesh, mesh, rings, expected, [], hollow=hollow, flat=flat)
+            except CutClosureError:
+                pass
+
+    def key(current, group):
+        return frozenset(frozenset(map(tuple, current.vertices[ring].astype(np.float32))) for ring in group)
+
+    wanted = [key(mesh, group) for group in groups]
+    result = mesh
+    for index, target in enumerate(wanted):
+        if not index:
+            selected = groups[0]
+        else:
+            loops, unresolved = find_printable_holes(result)
+            options = [(loop,) for loop in loops]
+            if unresolved:
+                options.extend(find_touching_holes(result))
+            selected = next((group for group in options if key(result, group) == target), None)
+            if selected is None:
+                raise CutClosureError("Another selected opening changed during repair. Fill the openings separately.")
+        result = fill_printable_holes(result, selected, hollow=hollow, flat=flat)
+    return result
+
+
 def fill_printable_holes(mesh, rings, *, hollow=False, flat=False):
     """Replace one opening or a group sharing a junction, as a single edit."""
     loops, unresolved = find_printable_holes(mesh)
@@ -703,7 +738,7 @@ def finish_hole_group(mesh, candidate, rings, expected_open_edges, junction_ids,
     for ring in sorted(rings, key=len, reverse=True):
         candidate = flat_fill_cut_rim(candidate, ring) if flat else close_cut_rim(candidate, ring)
     orient_volume_faces(candidate)
-    result = trimesh.Trimesh(np.asarray(candidate.vertices, dtype=np.float32), candidate.faces)
+    result = printable_edit_at_stl_precision(candidate, closed=expected_open_edges == 0)
     remaining, remaining_unresolved = find_printable_holes(result)
     if sum(map(len, remaining)) + remaining_unresolved != expected_open_edges:
         raise CutClosureError("The patch did not close just the selected open edges.")
@@ -729,6 +764,27 @@ def finish_hole_group(mesh, candidate, rings, expected_open_edges, junction_ids,
         if hollow:
             verify_exported_opening(result)
         result.metadata.pop("printable_open_draft", None)
+    return result
+
+
+def printable_edit_at_stl_precision(candidate, *, closed):
+    result = trimesh.Trimesh(np.asarray(candidate.vertices, dtype=np.float32), candidate.faces)
+    if not closed or result.is_volume or not candidate.is_volume or candidate.body_count != 1:
+        return result
+    counts = np.bincount(result.edges_unique_inverse)
+    if not 0 < np.count_nonzero(counts > 2) <= 16 or np.any(counts == 1):
+        return result
+    # STL rounding can collapse a nearly coincident sliver away from the edit.
+    # Simplify the closed double-precision surface by 10 nanometres before casting.
+    from experiments.widened_base_example import as_manifold
+
+    try:
+        raw = as_manifold(candidate).simplify(1e-5).to_mesh64()
+    except (ValueError, RuntimeError):
+        return result
+    fixed = trimesh.Trimesh(raw.vert_properties[:, :3].astype(np.float32), raw.tri_verts)
+    if fixed.is_volume and fixed.body_count == 1 and np.allclose(fixed.bounds, result.bounds, atol=1e-5, rtol=0):
+        return fixed
     return result
 
 
@@ -1048,7 +1104,7 @@ def close_brush_gaps(mesh, marked, on_floor):
 
 
 def edit_printable(mesh, selected, *, smooth=False, hollow=False, smooth_strength=0.5, brush_radius=3.0,
-                   smoothed_vertices=None, shrink_smooth=False):
+                   smoothed_vertices=None, shrink_smooth=False, add_volume=False):
     faces = np.asarray(mesh.faces)
     vertices = np.asarray(mesh.vertices)
     if not len(selected):
@@ -1058,6 +1114,7 @@ def edit_printable(mesh, selected, *, smooth=False, hollow=False, smooth_strengt
     requested = int(marked.sum())
     bottom = float(mesh.bounds[0, 2])
     on_floor = vertices[:, 2] <= bottom + 1e-5
+    open_draft = bool(smooth and mesh.metadata.get("printable_open_draft"))
     if smooth:
         if smoothed_vertices is None:
             candidate, smoothing_peak = smooth_selection(
@@ -1068,9 +1125,10 @@ def edit_printable(mesh, selected, *, smooth=False, hollow=False, smooth_strengt
             smoothing_peak = float(np.linalg.norm(smoothed_vertices - vertices, axis=1).max())
         collapsed = 0
         stroke_fraction = 1.0
-        if shrink_smooth:
+        if shrink_smooth or open_draft:
+            patch_options = {"reduce": False} if add_volume or open_draft else {}
             try:
-                candidate, collapsed = finish_shrink_smooth(candidate, marked)
+                candidate, collapsed = finish_shrink_smooth(candidate, marked, **patch_options)
             except SmoothCollisionError:
                 if smoothed_vertices is None:
                     raise
@@ -1079,7 +1137,7 @@ def edit_printable(mesh, selected, *, smooth=False, hollow=False, smooth_strengt
                 for fraction in (0.5, 0.25):
                     reduced = trimesh.Trimesh(vertices + fraction * (smoothed_vertices - vertices), faces, process=False)
                     try:
-                        candidate, collapsed = finish_shrink_smooth(reduced, marked)
+                        candidate, collapsed = finish_shrink_smooth(reduced, marked, **patch_options)
                     except SmoothCollisionError:
                         continue
                     smoothing_peak *= fraction
@@ -1171,15 +1229,23 @@ def edit_printable(mesh, selected, *, smooth=False, hollow=False, smooth_strengt
         orient_volume_faces(candidate)
 
     # Merge and validate at the coordinate precision the STL export will use.
-    result = trimesh.Trimesh(np.asarray(candidate.vertices, dtype=np.float32), candidate.faces)
-    if not result.is_volume or result.body_count != 1 or not np.isclose(result.bounds[0, 2], bottom, atol=1e-5, rtol=0):
+    result = printable_edit_at_stl_precision(candidate, closed=not open_draft)
+    if open_draft:
+        before = vertices[_boundary_edges(mesh)].astype(np.float32).reshape(-1, 3)
+        after = result.vertices[_boundary_edges(result)].reshape(-1, 3)
+        if (len(before) != len(after) or result.body_count != mesh.body_count
+                or not result.is_winding_consistent or np.any(np.bincount(result.edges_unique_inverse) > 2)
+                or (len(after) and cKDTree(before).query(after)[0].max() > 1e-6)):
+            raise ModelBuildError("The brush would change an open rim. Move farther from the opening.")
+        result.metadata["printable_open_draft"] = True
+    elif not result.is_volume or result.body_count != 1 or not np.isclose(result.bounds[0, 2], bottom, atol=1e-5, rtol=0):
         raise ModelBuildError("The edit did not leave one closed model at the original base height.")
-    if hollow:
+    if hollow and not open_draft:
         verify_exported_opening(result)
     result.metadata["model_type"] = "Hollow" if hollow else mesh.metadata.get("model_type")
     for key in ("engraved_name", "engraved_height_mm", "engraving_wall", "engraving_cut_height",
                 "engraving_rear_rotation", "engraving_molar_targets", "engraving_gingival_heights",
-                "engraving_has_backing"):
+                "engraving_has_backing", "engraving_tooth_columns", "color_crown_cells", "attached_crowns", "crown_overlaps"):
         if key in mesh.metadata:
             result.metadata[key] = mesh.metadata[key]
     result.metadata["marked_faces_requested"] = requested
@@ -1256,7 +1322,7 @@ class SmoothCollisionError(ModelBuildError):
     """The smoothed surface crosses the retained mesh or itself."""
 
 
-def finish_shrink_smooth(candidate, marked):
+def finish_shrink_smooth(candidate, marked, *, reduce=True):
     """Check the altered patch for crossings, then optionally reduce its interior."""
     vertices = np.asarray(candidate.vertices)
     faces = np.asarray(candidate.faces)
@@ -1282,7 +1348,7 @@ def finish_shrink_smooth(candidate, marked):
         local.remove_unreferenced_vertices()
         return not patch_intersects_retained(points, triangles, triangles, patch_locator(local), self_check=True)
 
-    if len(patch) >= 64:
+    if reduce and len(patch) >= 64:
         reduced = simplify_closure_patch(
             vertices, patch, retained, target_faces=int(0.8 * len(patch)), max_faces=len(patch) - 1, tolerance=0.06,
         )
@@ -1292,7 +1358,7 @@ def finish_shrink_smooth(candidate, marked):
             if reduced.is_volume and reduced.body_count == 1:
                 return reduced, len(faces) - len(reduced.faces)
     if not clear(vertices, patch):
-        raise SmoothCollisionError("Shrink smooth would cross another part of the model. Try less strength or a smaller brush.")
+        raise SmoothCollisionError("The brush edit would cross another part of the model. Try less strength or a smaller brush.")
     return candidate, 0
 
 
@@ -1439,6 +1505,9 @@ class LiveSmoothBrush:
         self.counts = np.bincount(self.faces.ravel(), minlength=len(mesh.vertices))
         self.floor = float(mesh.bounds[0, 2]) + 1e-5
         self.has_editable_interior = False
+        self.open_rim = np.zeros(len(self.original), dtype=bool)
+        if mesh.metadata.get("printable_open_draft"):
+            self.open_rim[_boundary_edges(mesh)] = True
         self.offset_bound = 0.0
         points = self.surface.points
         self.normal_sums = np.zeros_like(points)
@@ -1453,15 +1522,20 @@ class LiveSmoothBrush:
         sums = self.normal_sums[ids]
         self.surface.point_data["Normals"][ids] = sums / np.maximum(np.linalg.norm(sums, axis=1), 1e-12)[:, None]
 
-    def dab(self, selected, strength, radius, *, shrink=False, flatten=False, center=None):
+    def dab(self, selected, strength, radius, *, shrink=False, flatten=False, add=False, center=None):
         faces = self.faces[selected]
         points = self.surface.points
         ids, counts = np.unique(faces, return_counts=True)
-        movable = ids[(counts == self.counts[ids]) & (points[ids, 2] > self.floor)]
+        movable = ids[(counts == self.counts[ids]) & (points[ids, 2] > self.floor) & ~self.open_rim[ids]]
         if not len(movable):
             return False
         self.has_editable_interior = True
-        if flatten:
+        if add:
+            center = points[ids].mean(axis=0) if center is None else center
+            radial = np.linalg.norm(points[movable] - center, axis=1) / max(radius, 1e-6)
+            falloff = np.maximum(0, 1 - radial**2)**2
+            delta = self.surface.point_data["Normals"][movable] * (0.22 * strength * falloff[:, None])
+        elif flatten:
             delta = flatten_offsets(points, faces, ids, movable, center, radius, strength)
             if delta is None:
                 return False
@@ -1471,7 +1545,7 @@ class LiveSmoothBrush:
             except ModelBuildError:
                 return False
         offset = points[movable] + delta - self.original[movable]
-        if not (shrink or flatten):
+        if not (shrink or flatten or add):
             distance = np.linalg.norm(offset, axis=1)
             limit = 0.4 * float(np.clip(strength, 0.05, 1.0))
             offset *= np.minimum(1, limit / np.maximum(distance, 1e-12))[:, None]

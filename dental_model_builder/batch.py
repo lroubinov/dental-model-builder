@@ -7,9 +7,10 @@ import json
 import logging
 from pathlib import Path
 from shutil import copyfileobj, rmtree
-from tempfile import NamedTemporaryFile, mkdtemp
+from tempfile import NamedTemporaryFile
 from threading import RLock
 from time import perf_counter, time
+from uuid import uuid4
 
 from .catalog import file_arrival_date, scan_details, validate_final_stl
 from .diagnostics import format_recognition_triangles, recognition_triangle_counts
@@ -43,6 +44,7 @@ class BatchItem:
     arrival_date: str | None = None
     engraving_base: str | None = None
     auto_approved: bool = False
+    open_edit_draft: bool = False
 
     @property
     def stage_totals(self):
@@ -203,19 +205,34 @@ class BatchRun:
                 "models": [shareable_item(index, item) for index, item in enumerate(self.items, 1)],
             }
 
+    def set_export_directory(self, folder):
+        folder = Path(folder).resolve()
+        if not folder.is_dir() or folder.is_relative_to(self.folder.resolve()):
+            raise ValueError("Choose an existing export folder outside the Batch report folder.")
+        with self.lock:
+            previous = self.export_directory
+            self.export_directory = folder
+            try:
+                save_batch_summary(self)
+            except OSError:
+                self.export_directory = previous
+                raise
+            self.save_report()
+
     def export_ready(self):
         """Publish ready models beside the staging folder without replacing files."""
         count = 0
         errors = []
         with self.lock:
             items = list(self.items)
+            destination = self.export_directory or self.folder.parent
         for item in items:
             if item.review or item.error or item.exported or not item.artifact:
                 continue
             source = self.folder / item.artifact
             started = perf_counter()
             try:
-                target = copy_unique(source, self.export_directory or self.folder.parent)
+                target = copy_unique(source, destination)
             except OSError as exc:
                 errors.append(f"{Path(item.source).name}: {exc}")
                 continue
@@ -252,7 +269,7 @@ def reports_folder():
     return root
 
 
-def saved_batches(root, *, last_report=None, recent_reports=(), drafts=False):
+def saved_batches(root, *, last_report=None, recent_reports=(), drafts=False, skipped=None):
     """Discover saved runs and known older report folders, newest run first."""
     prefix = "EngravingDraft_" if drafts else "DentalBatch_"
     paths = sorted(root.glob(f"{prefix}*/batch_report.json"))
@@ -272,7 +289,11 @@ def saved_batches(root, *, last_report=None, recent_reports=(), drafts=False):
             seen.add(report)
             updated = report.stat().st_mtime
             run = BatchRun.from_report(report)
-        except (OSError, RuntimeError, ValueError, TypeError):
+        except FileNotFoundError:
+            continue
+        except (OSError, RuntimeError, ValueError, TypeError) as error:
+            if skipped is not None:
+                skipped[path] = error
             continue
         if run.items and (not drafts or run.items[0].review):
             if isinstance(run.started_at, (float, int)) and 0 < run.started_at < 1e11:
@@ -325,21 +346,26 @@ def discard_engraving_base(folder, relative):
             base.unlink(missing_ok=True)
 
 
-def stage_engraving_draft(run, item, mesh, baseline, *, notes=None, reuse_base=False):
+def stage_engraving_draft(run, item, mesh, baseline, *, notes=None, reuse_base=False, allow_open=False):
     """Publish a pending model and its reversible baseline before changing the report."""
     directory = run.folder / "engraving-edits"
     directory.mkdir(exist_ok=True)
-    destination = Path(mkdtemp(prefix="Edit_", dir=directory))
+    destination = directory / f"Edit_{uuid4().hex[:16]}"
+    destination.mkdir()
     filename = Path(item.artifact).name if item.artifact else f"{Path(item.source).stem}_printable.stl"
     target = destination / filename
     with run.lock:
         previous = item.__dict__.copy()
         base = None
         try:
-            DentalModelPipeline.export(mesh, target)
+            if allow_open and mesh.metadata.get("printable_open_draft"):
+                mesh.export(target, file_type="stl")
+            else:
+                DentalModelPipeline.export(mesh, target)
+            item.open_edit_draft = bool(allow_open and mesh.metadata.get("printable_open_draft"))
             if reuse_base and item.engraving_base and (run.folder / item.engraving_base).is_file():
                 base = item.engraving_base
-            else:
+            elif baseline is not None:
                 base = save_engraving_base(run.folder, baseline)
             item.engraving_base = base
             item.artifact = target.relative_to(run.folder).as_posix()
@@ -457,7 +483,10 @@ def prepare_batch(sources, destination, settings: ModelSettings, progress, cance
     dates = {path: watched_dates.get(str(path)) or file_arrival_date(path) for path in sources}
     settings = replace(settings, source_is_oriented=False)
     settings.validate()
-    folder = Path(mkdtemp(prefix="DentalBatch_", dir=staging_root if staging_root is not None else reports_folder()))
+    # Windows creates tempfile directories with a private ACL. Reports need
+    # to inherit access from their parent for the desktop and watcher.
+    folder = (Path(staging_root) if staging_root is not None else reports_folder()) / f"DentalBatch_{uuid4().hex[:16]}"
+    folder.mkdir()
     result = BatchRun(folder, [], settings=asdict(settings), export_directory=Path(destination).resolve(), started_at=time())
     save_batch_summary(result)
     result.save_report()

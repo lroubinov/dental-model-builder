@@ -194,3 +194,12 @@ The next development gate should be a regression corpus of de-identified real
 upper/lower scans with expected orientation, acceptable trim, single-component,
 watertightness, and slicer-import results recorded for every case.
 
+### Color Model
+
+The viewport toggle displays recognized crowns in an approximate A2 shade and
+gingiva in pink. STL export keeps the original geometry. On a scan without
+saved recognition the first click starts tooth recognition in the background.
+The bundled material samples are cropped, normalized and tinted from the
+[MakeHuman teeth atlas](https://github.com/dmaugis/makehuman-py3-assets/blob/master/base/teeth/materials/teeth.png),
+part of the [CC0 MakeHuman system assets](https://www.makehumancommunity.org/assets/assetpacks/makehuman_system_assets.html).
+

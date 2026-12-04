@@ -35,6 +35,9 @@ dental-model = "dental_model_builder.gui:main"
 [tool.setuptools.packages.find]
 include = ["dental_model_builder*", "experiments*"]
 
+[tool.setuptools.package-data]
+dental_model_builder = ["dental-model.ico", "dental-materials.png"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 

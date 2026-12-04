@@ -29,3 +29,4 @@ Batch reports/
 *.sqlite*
 *.png
 *.jpg
+!/dental_model_builder/dental-materials.png

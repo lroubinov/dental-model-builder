@@ -8,6 +8,7 @@ import pyvista as pv
 from scipy.optimize import isotonic_regression
 import trimesh
 from shapely import (
+    box,
     constrained_delaunay_triangles,
     covers,
     distance,
@@ -212,6 +213,8 @@ def project_onto_base(mesh, *, included_outline=None):
     vertices = np.round(np.asarray(mesh.vertices[:, :2]), 2)
     grid_size = 0.01
     interior = None
+    covered_tiles = None
+    tile_size = 2.0
     if included_outline is not None:
         # Keep triangles close to the rim so precision-grid rounding cannot
         # turn a discarded triangle into part of the exterior silhouette.
@@ -220,9 +223,30 @@ def project_onto_base(mesh, *, included_outline=None):
             interior = None
         else:
             prepare(interior)
+            if len(mesh.faces) >= 20_000:
+                bounds = np.asarray(interior.bounds).reshape(2, 2)
+                tile_start, tile_end = np.floor(bounds / tile_size).astype(int)
+                width, depth = tile_end - tile_start + 1
+                if width * depth <= 20_000:
+                    x, y = np.meshgrid(
+                        tile_size * np.arange(tile_start[0], tile_end[0] + 1),
+                        tile_size * np.arange(tile_start[1], tile_end[1] + 1),
+                        indexing="ij",
+                    )
+                    covered_tiles = covers(interior, box(x, y, x + tile_size, y + tile_size))
     batches = []
     for first in range(0, len(mesh.faces), 20000):
         triangles = vertices[mesh.faces[first:first + 20000]]
+        if covered_tiles is not None:
+            # A triangle wholly inside a covered rectangle would be discarded
+            # by the polygon test below. Avoid allocating that geometry in GEOS.
+            low = np.floor(triangles.min(axis=1) / tile_size).astype(int) - tile_start
+            high = np.floor(triangles.max(axis=1) / tile_size).astype(int) - tile_start
+            same_tile = np.all((low == high) & (low >= 0) & (low < covered_tiles.shape), axis=1)
+            eligible = np.flatnonzero(same_tile)
+            indices = low[eligible]
+            same_tile[eligible] = covered_tiles[indices[:, 0], indices[:, 1]]
+            triangles = triangles[~same_tile]
         u = triangles[:, 1] - triangles[:, 0]
         v = triangles[:, 2] - triangles[:, 0]
         area = np.abs(u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0])

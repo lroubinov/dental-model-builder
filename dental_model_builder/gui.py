@@ -6,9 +6,11 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import sys
+import sqlite3
 import time
 from dataclasses import asdict, replace
 from io import BytesIO
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory, mkdtemp
@@ -17,7 +19,7 @@ import numpy as np
 import pyvista as pv
 import trimesh
 from PySide6.QtCore import QEvent, QLockFile, QObject, QPointF, QSettings, QThread, QTimer, Qt, QUrl, Signal, Slot
-from PySide6.QtGui import QAction, QBrush, QCloseEvent, QColor, QDesktopServices, QFont, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QAction, QBrush, QCloseEvent, QColor, QDesktopServices, QFont, QIcon, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -33,6 +35,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QAbstractItemView,
     QInputDialog,
     QMainWindow,
     QMessageBox,
@@ -55,7 +59,7 @@ from scipy.spatial import cKDTree
 from vtkmodules.util.numpy_support import vtk_to_numpy
 from vtkmodules.vtkCommonCore import vtkFloatArray
 from vtkmodules.vtkCommonDataModel import vtkStaticCellLocator
-from vtkmodules.vtkRenderingCore import vtkCellPicker
+from vtkmodules.vtkRenderingCore import vtkActor2D, vtkCellPicker, vtkCoordinate, vtkPolyDataMapper2D
 
 from .pipeline import (
     DEFAULT_TOOTH_FACE_LIMIT, MAX_GPU_TOOTH_FACE_LIMIT, DentalModelPipeline, MeshReport, ModelBuildError,
@@ -66,10 +70,11 @@ from .batch import (
     delete_saved_batch, discard_engraving_base, save_batch_summary, save_engraving_base, save_failure_preview,
     stage_engraving_draft,
 )
-from .brush import brush_patch, triangle_neighbors
+from .brush import brush_patch, triangle_neighbors, visible_face_ids
 from .catalog import Catalog, copy_legacy_catalog, data_root, filter_models, legacy_data_root, scan_details, validate_final_stl
 from .diagnostics import format_recognition_triangles, recognition_triangle_count, recognition_triangle_counts
-from .engraving import engrave_name, engraving_geometry, infer_engraving_geometry, preview_engraving
+from .engraving import (engrave_name, engraving_geometry, freehand_preview, hits_tooth_columns,
+                        infer_engraving_geometry, automatic_engraving_plan, engraving_contact_patch)
 from .folder_watch import WatchQueue, launch_background, remove_background_startup, start_background, startup_registered
 
 
@@ -241,6 +246,8 @@ class LoadWorker(QObject):
         self.model_type = model_type
         self.engraving_base = engraving_base
         self.allow_open = allow_open
+        self.batch_edit_draft = False
+        self.raw_scan = False
 
     @Slot()
     def run(self) -> None:
@@ -269,12 +276,12 @@ class LoadWorker(QObject):
                 self.progress.emit("Checking prepared model", 55)
                 report = MeshReport.from_mesh(mesh)
                 if not mesh.is_volume or report.components != 1:
-                    if not (self.allow_open and report.boundary_edges > 0):
+                    if not (self.batch_edit_draft or (self.allow_open and report.boundary_edges > 0)):
                         raise ValueError("The printable STL must be one closed volume.")
                     mesh.metadata["printable_open_draft"] = True
                 from experiments.approved_base_hollow import HollowOpeningError, verify_exported_opening
 
-                if model_type is None or model_type == "Hollow":
+                if not mesh.metadata.get("printable_open_draft") and (model_type is None or model_type == "Hollow"):
                     try:
                         verify_exported_opening(mesh)
                     except HollowOpeningError:
@@ -293,6 +300,9 @@ class LoadWorker(QObject):
                 self.complete.emit(mesh, _model_preview(mesh), report)
                 return
             loaded = pipeline.load(self.path)
+            if self.raw_scan:
+                self.complete.emit(loaded, _model_preview(loaded), None)
+                return
             self.progress.emit("Cleaning scan", 35)
             cleaned = pipeline.clean(loaded, ModelSettings())
             self.progress.emit("Orienting scan", 65)
@@ -321,6 +331,8 @@ class BuildWorker(QObject):
         self.source_name = source_name
         self.reuse_recognition = reuse_recognition
         self.saved_recognition = None
+        self.previous_cut = None
+        self.attached_crowns = ()
 
     @Slot()
     def run(self) -> None:
@@ -338,6 +350,8 @@ class BuildWorker(QObject):
             options = {}
             if self.saved_recognition is not None:
                 options["tooth_recognition"] = self.saved_recognition
+            if self.previous_cut is not None:
+                options["previous_cut"] = self.previous_cut
             if self.reuse_recognition is not None:
                 from .tooth_based import reuse_recognition_after_face_deletion
 
@@ -346,6 +360,18 @@ class BuildWorker(QObject):
                     original, self.mesh, mask, recognition_settings, progress,
                 )
             result = pipeline.run(self.mesh, self.settings, **options)
+            if self.attached_crowns:
+                from .tooth_library import restore_crowns
+
+                progress("Restoring attached library teeth", 96)
+                try:
+                    final = restore_crowns(result.final_mesh, self.attached_crowns)
+                    if result.engraving_source is not None:
+                        result.engraving_source = restore_crowns(result.engraving_source, self.attached_crowns)
+                except (ValueError, RuntimeError) as error:
+                    raise ValueError(f"The new cut could not reconnect an attached tooth. The existing model was kept. {error}") from error
+                result.stages["Printable model"] = final
+                result.report = MeshReport.from_mesh(final)
             result.build_settings = self.settings
             if self.rebuild_folder is not None:
                 progress("Saving validated repaired STL", 97)
@@ -399,7 +425,7 @@ class PrintableEditWorker(QObject):
 
     @Slot()
     def run(self):
-        from .printable_edit import closure_preview, delete_printable_faces, edit_printable, fill_printable_holes
+        from .printable_edit import closure_preview, delete_printable_faces, edit_printable, fill_selected_openings
 
         preview_failure = {} if not self.smooth and self.engraving is None else None
         token = closure_preview.set(preview_failure)
@@ -407,10 +433,22 @@ class PrintableEditWorker(QObject):
             hollow = self.mesh.metadata.get("model_type") == "Hollow"
             if self.engraving is not None:
                 mesh = engrave_name(self.mesh, hollow=hollow, **self.engraving)
+            elif self.operation == "add_tooth":
+                from .tooth_library import attach_crown
+
+                crown, clean = self.selected
+                mesh = attach_crown(self.mesh, crown)
+                self.updated_clean_base = attach_crown(clean, crown) if clean is not None else None
+            elif self.operation == "remove_tooth":
+                from .tooth_library import remove_crown
+
+                index, clean = self.selected
+                mesh = remove_crown(self.mesh, index)
+                self.updated_clean_base = remove_crown(clean, index) if clean is not None else None
             elif self.operation == "delete_only":
                 mesh = delete_printable_faces(self.mesh, self.selected)
             elif self.operation in {"fill_hole", "flat_fill_hole"}:
-                mesh = fill_printable_holes(
+                mesh = fill_selected_openings(
                     self.mesh, self.selected, hollow=hollow, flat=self.operation == "flat_fill_hole",
                 )
             else:
@@ -418,6 +456,7 @@ class PrintableEditWorker(QObject):
                     self.mesh, self.selected, smooth=self.smooth, hollow=hollow,
                     smooth_strength=self.smooth_strength, brush_radius=self.brush_radius,
                     smoothed_vertices=self.smoothed_vertices, shrink_smooth=self.shrink_smooth,
+                    add_volume=self.operation == "add_volume",
                 )
             preview = None if self.smoothed_vertices is not None and not self.shrink_smooth else _model_preview(mesh)
             report = self.original_report
@@ -625,7 +664,7 @@ class MainWindow(QMainWindow):
         self.batch_stop_action.setEnabled(False)
         self.batch_open_action = batch_menu.addAction("Recent Batches…", self._open_saved_batch)
         watch_menu = self.menuBar().addMenu("Folder watch")
-        watch_menu.addAction("Watch folder with current settings…", self._configure_watch)
+        watch_menu.addAction("Watch settings… / הגדרות מעקב", self._configure_watch)
         watch_menu.addAction("Watch status…", self._show_watch_status)
         watch_menu.addAction("Resume paused files", self._resume_watch)
         watch_menu.addAction("Stop folder watch", self._disable_watch)
@@ -722,11 +761,11 @@ class MainWindow(QMainWindow):
         self.engraving_name.setPlaceholderText("Auto from STL filename")
         self.engraving_name.textEdited.connect(self._remember_engraving_name)
         self.engraving_height = ScrollSafeDoubleSpinBox()
-        self.engraving_height.setRange(1.05, 4.0)
+        self.engraving_height.setRange(1.05, 100.0)
         self.engraving_height.setValue(1.80)
         self.engraving_height.setSingleStep(0.05)
         self.engraving_height.setSuffix(" mm")
-        self.engraving_height.setToolTip("גובה האותיות במ״מ. סמן Auto fit כדי לאפשר הקטנה כששם ארוך לא נכנס.")
+        self.engraving_height.setToolTip("שינוי הגובה בוחר מידה מדויקת במ״מ. אפשר להפעיל שוב Auto fit כדי לאפשר הקטנה.")
         self.engraving_depth = ScrollSafeDoubleSpinBox()
         self.engraving_depth.setRange(0.01, sys.float_info.max)
         self.engraving_depth.setValue(0.30)
@@ -760,6 +799,14 @@ class MainWindow(QMainWindow):
         self.pick_engraving_position.setCheckable(True)
         self.pick_engraving_position.toggled.connect(self._pick_engraving_toggled)
         self.pick_engraving_position.setEnabled(False)
+        self.drag_engraving = QPushButton("גרור חריטה על הדופן")
+        self.drag_engraving.setCheckable(True)
+        self.drag_engraving.setEnabled(False)
+        self.drag_engraving.clicked.connect(self._start_engraving_drag)
+        self._dragging_engraving = False
+        self._tooth_pick = None
+        self._tooth_editor = None
+        self._crown_gizmo = None
         self.reset_engraving_position = QPushButton("Auto placement / חזור למיקום אוטומטי")
         self.reset_engraving_position.clicked.connect(self._reset_engraving_placement)
         self.reset_engraving_position.hide()
@@ -896,6 +943,7 @@ class MainWindow(QMainWindow):
         engraving_form.addRow(self.remove_engraving_button)
         engraving_form.addRow(self.engraving_preview_status)
         engraving_form.addRow(self.pick_engraving_position)
+        engraving_form.addRow(self.drag_engraving)
         engraving_form.addRow(self.reset_engraving_position)
         engraving_form.addRow("Sides / צדדים", self.engraving_side)
         engraving_form.addRow(self.engraving_autofit)
@@ -921,10 +969,32 @@ class MainWindow(QMainWindow):
         self.edit_margin_button = QPushButton("גרור נקודה בקו החיתוך")
         self.edit_margin_button.setCheckable(True)
         self.edit_margin_button.setEnabled(False)
-        self.edit_margin_button.setToolTip("במבט צד גרור את הקו הצהוב למעלה או למטה. שחרור העכבר מעדכן את המודל עם הזיהוי הקיים.")
+        self.edit_margin_button.setToolTip("גרור את הקו הצהוב עם Shift. לחץ החל תיקונים מקומיים כדי לבנות מחדש.")
         self.edit_margin_button.clicked.connect(self._start_margin_drag)
         self.margin_drag = None
+        self.pending_margin_edits = []
+        self.pending_tooth_edits = []
+        self.pending_cut_strokes = []
+        self.cut_stroke = None
         cut_form.addRow(self.edit_margin_button)
+        self.draw_cut_button = QPushButton("צייר קו חיתוך מקומי")
+        self.draw_cut_button.setCheckable(True)
+        self.draw_cut_button.clicked.connect(self._start_cut_drawing)
+        cut_form.addRow(self.draw_cut_button)
+        self.edit_tooth_button = QPushButton("תיקון סימון שיניים")
+        self.edit_tooth_button.setCheckable(True)
+        self.edit_tooth_button.clicked.connect(self._start_tooth_marking)
+        cut_form.addRow(self.edit_tooth_button)
+        self.apply_local_edits = QPushButton("החל תיקונים מקומיים")
+        self.apply_local_edits.setEnabled(False)
+        self.apply_local_edits.clicked.connect(self._apply_local_cut_edits)
+        self.cancel_local_edits = QPushButton("בטל סימונים ממתינים")
+        self.cancel_local_edits.setEnabled(False)
+        self.cancel_local_edits.clicked.connect(self._clear_local_cut_edits)
+        cut_form.addRow(self.apply_local_edits, self.cancel_local_edits)
+        self.prepare_batch_cut = QPushButton("טען שלבי חיתוך מהסריקה")
+        self.prepare_batch_cut.clicked.connect(self._prepare_batch_cut_edit)
+        cut_form.addRow(self.prepare_batch_cut)
         cut_form.addRow(self.auto_trim)
         cut_form.addRow("Trim amount / כמות חיתוך", self.trim_amount)
         cut_form.addRow("Cut height / גובה חיתוך ידני", self.cut_height)
@@ -974,7 +1044,7 @@ class MainWindow(QMainWindow):
         self.smooth_selection_button = QPushButton("Smooth brush")
         self.smooth_selection_button.setToolTip("החלקה במברשת")
         self.smooth_selection_button.setCheckable(True)
-        self.smooth_selection_button.clicked.connect(lambda checked: self._set_edit_tool("smooth" if checked else None))
+        self.smooth_selection_button.clicked.connect(self._start_smooth_tool)
         self.smooth_selection_button.setEnabled(False)
         self.smooth_strength = ScrollSafeSpinBox()
         self.smooth_strength.setRange(10, 100)
@@ -988,6 +1058,10 @@ class MainWindow(QMainWindow):
         self.smooth_mode.addItem("Flatten · השטחה", "flatten")
         self.smooth_mode.addItem("Smooth · החלקה עדינה", "smooth")
         self.smooth_mode.addItem("Shrink smooth · כיווץ", "shrink")
+        self.smooth_mode.addItem("Add · הוספת נפח", "add")
+        self.add_volume_button = QPushButton("Add")
+        self.add_volume_button.setToolTip("הוסף נפח בעזרת Shift ומברשת")
+        self.add_volume_button.clicked.connect(self._enable_volume_brush)
         self.smooth_mode.setToolTip("במצב השטחה החזק Shift ולחיצה שמאלית או גרור כדי ליישר את האזור לפי הדופן סביבו.")
         self.smooth_mode.hide()
         self.cancel_selection_button = QPushButton("Clear selection")
@@ -996,6 +1070,14 @@ class MainWindow(QMainWindow):
         self.undo_edit_button.clicked.connect(self._undo_manual_edit)
         self.redo_edit_button = QPushButton("Redo")
         self.redo_edit_button.clicked.connect(self._redo_manual_edit)
+        for label, key, handler in (
+            ("Undo mesh edit", "Ctrl+Z", self._undo_manual_edit),
+            ("Redo mesh edit", "Ctrl+Y", self._redo_manual_edit),
+        ):
+            action = QAction(label, self)
+            action.setShortcut(key)
+            action.triggered.connect(handler)
+            self.addAction(action)
         self.reset_edit_button = QPushButton("Reset")
         self.reset_edit_button.clicked.connect(self._reset_manual_edit)
         self.cleanup_status = QLabel("")
@@ -1018,6 +1100,10 @@ class MainWindow(QMainWindow):
         self.approve_cut_button.clicked.connect(self._approve_automatic_cut)
         self.approve_cut_button.hide()
         layout.addWidget(self.approve_cut_button)
+        self.save_batch_edits = QPushButton("Save Batch draft / שמור עריכות")
+        self.save_batch_edits.clicked.connect(self._save_active_batch_edit)
+        self.save_batch_edits.hide()
+        layout.addWidget(self.save_batch_edits)
 
         section = QLabel("PROCESSING STAGE")
         section.setObjectName("section")
@@ -1056,7 +1142,20 @@ class MainWindow(QMainWindow):
         workspace_header = QFrame()
         workspace_header.setObjectName("workspace_header")
         workspace_header.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        workspace_info = QVBoxLayout(workspace_header)
+        header_row = QHBoxLayout(workspace_header)
+        header_row.setContentsMargins(8, 0, 0, 0)
+        self.color_model = QPushButton("Color Model")
+        self.color_model.setCheckable(True)
+        self.color_model.setEnabled(False)
+        self.color_model.setToolTip("הדמיית חניכיים ושיניים בגוון A2 לפי זיהוי השיניים")
+        self.color_model.toggled.connect(self._toggle_model_color)
+        header_row.addWidget(self.color_model)
+        self._color_job = None
+        self._color_timer = QTimer(self)
+        self._color_timer.setInterval(150)
+        self._color_timer.timeout.connect(self._finish_model_color)
+        workspace_info = QVBoxLayout()
+        header_row.addLayout(workspace_info, 1)
         workspace_info.setContentsMargins(12, 6, 16, 6)
         workspace_info.setSpacing(2)
         self.patient_label = QLabel()
@@ -1077,14 +1176,25 @@ class MainWindow(QMainWindow):
         edit_toolbar_layout.setSpacing(4)
         edit_toolbar_layout.addWidget(self.brush_button)
         edit_toolbar_layout.addWidget(self.lasso_button)
+        self.lasso_visible_only = QCheckBox("Visible only")
+        self.lasso_visible_only.setChecked(True)
+        self.lasso_visible_only.hide()
+        edit_toolbar_layout.addWidget(self.lasso_visible_only)
         edit_toolbar_layout.addWidget(QLabel("Radius:"))
         edit_toolbar_layout.addWidget(self.brush_radius)
         edit_toolbar_layout.addWidget(self.apply_lasso_button)
         edit_toolbar_layout.addWidget(self.smooth_selection_button)
+        edit_toolbar_layout.addWidget(self.add_volume_button)
         edit_toolbar_layout.addWidget(self.cancel_selection_button)
         edit_toolbar_layout.addWidget(self.undo_edit_button)
         edit_toolbar_layout.addWidget(self.redo_edit_button)
         edit_toolbar_layout.addWidget(self.reset_edit_button)
+        self.add_tooth_button = QPushButton("הוסף שן…")
+        self.add_tooth_button.clicked.connect(self._start_tooth_insert)
+        edit_toolbar_layout.addWidget(self.add_tooth_button)
+        self.remove_tooth_button = QPushButton("Remove added tooth…")
+        self.remove_tooth_button.clicked.connect(self._remove_added_tooth)
+        edit_toolbar_layout.addWidget(self.remove_tooth_button)
         edit_toolbar_layout.addStretch(1)
         preview_layout.addWidget(edit_toolbar)
         cleanup_row = QHBoxLayout()
@@ -1106,10 +1216,14 @@ class MainWindow(QMainWindow):
         preview_layout.addWidget(self.plotter.interactor, 1)
         self.engraving_preview_timer = QTimer(self)
         self.engraving_preview_timer.setSingleShot(True)
-        self.engraving_preview_timer.setInterval(150)
+        self.engraving_preview_timer.setInterval(25)
+        self._engraving_plan_cache = None
+        self._engraving_preview_work = None
+        self._engraving_preview_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="engraving-preview")
+        self._engraving_locator_cache = None
         self.engraving_preview_timer.timeout.connect(self._refresh_engraving_preview)
         self.live_engraving.toggled.connect(self._schedule_engraving_preview)
-        self.engraving_height.valueChanged.connect(self._schedule_engraving_preview)
+        self.engraving_height.valueChanged.connect(self._engraving_height_changed)
         self.engraving_font.currentFontChanged.connect(self._schedule_engraving_preview)
         self.engraving_name.textChanged.connect(self._schedule_engraving_preview)
         self.engraving_forward.valueChanged.connect(self._schedule_engraving_preview)
@@ -1167,11 +1281,6 @@ class MainWindow(QMainWindow):
         self._toggle_reference_grid()
         if self.live_engraving.isChecked():
             self._schedule_engraving_preview()
-
-    def _open_model_check(self):
-        header = self.settings_sections["report"]
-        header.setChecked(True)
-        self.settings_scroll.verticalScrollBar().setValue(0)
 
     def _toggle_reference_grid(self, *_args):
         scene = self.current_preview_mesh
@@ -1246,6 +1355,12 @@ class MainWindow(QMainWindow):
         self.show_process_preview.setChecked(self.settings_store.value("show_process_preview", True, type=bool))
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self._tooth_editor is not None:
+            self._tooth_editor.reject()
+        if self._color_job is not None and not self._color_job[1].done():
+            self.statusBar().showMessage("מזהה שיניים לתצוגת הצבע. ניתן לסגור בסיום הזיהוי.")
+            event.ignore()
+            return
         if self.worker_thread is not None:
             self.statusBar().showMessage("Wait for the current model build to finish.")
             event.ignore()
@@ -1291,6 +1406,8 @@ class MainWindow(QMainWindow):
         self.settings_store.setValue("show_process_preview", self.show_process_preview.isChecked())
         self.watch_timer.stop()
         self.report_retention_timer.stop()
+        self.engraving_preview_timer.stop()
+        self._engraving_preview_pool.shutdown(wait=True, cancel_futures=True)
         self.archive_executor.shutdown(wait=False)
         self.plotter.close()
         super().closeEvent(event)
@@ -1419,9 +1536,26 @@ class MainWindow(QMainWindow):
         can_adjust = (not self.busy and self.source_mesh is not None and self.result is not None
                       and self.result.margin_edit_recognition is not None and "Cut comparison" in self.process_preview_views)
         self.edit_margin_button.setEnabled(can_adjust)
+        self.draw_cut_button.setEnabled(can_adjust)
+        self.edit_tooth_button.setEnabled(can_adjust and "Detected teeth" in self.process_preview_views)
+        pending = bool(self.pending_margin_edits or self.pending_tooth_edits or self.pending_cut_strokes)
+        self.apply_local_edits.setEnabled(can_adjust and pending)
+        self.cancel_local_edits.setEnabled(can_adjust and pending)
+        entry = self.active_batch_review
+        settings = (entry[0].settings or {}) if entry else {}
+        has_tooth_cut = (settings.get("gingival_margin_auto") or settings.get("gingival_margin_mm") is not None
+                         if settings else self._tooth_trim_active())
+        self.prepare_batch_cut.setVisible(bool(entry and not can_adjust and
+                                               not entry[1].error and has_tooth_cut))
+        self.prepare_batch_cut.setEnabled(not self.busy and self.worker_thread is None
+                                          and bool(entry and Path(entry[1].source).is_file()))
+        if not can_adjust or self.current_stage_name != "Detected teeth":
+            self.edit_tooth_button.setChecked(False)
         if not can_adjust or self.current_stage_name != "Cut comparison":
             self.edit_margin_button.setChecked(False)
+            self.draw_cut_button.setChecked(False)
             self.margin_drag = None
+            self.cut_stroke = None
         printable_mesh = self._printable_target()
         printable = printable_mesh is not None
         editable_model = self._printable_target(include_draft=True) is not None
@@ -1440,10 +1574,13 @@ class MainWindow(QMainWindow):
         self.fill_hole_button.setEnabled(editing and editable_model)
         self.inspect_open_edges.setVisible(bool(editable_model and self.result.report and self.result.report.boundary_edges))
         self.inspect_open_edges.setEnabled(editing)
-        self.smooth_selection_button.setVisible(printable)
-        self.smooth_selection_button.setEnabled(printable and not self.busy)
-        self.smooth_strength.setEnabled(printable and not self.busy)
-        self.smooth_mode.setEnabled(printable and not self.busy)
+        self.smooth_selection_button.setVisible(editable_model)
+        self.smooth_selection_button.setEnabled(editable_model and editing)
+        self.add_volume_button.setVisible(editable_model)
+        self.add_volume_button.setEnabled(editable_model and editing)
+        self.smooth_strength.setEnabled(editable_model and editing)
+        self.smooth_mode.setEnabled(editable_model and editing)
+        self.save_batch_edits.setVisible(bool(self.active_batch_review and self._has_unsaved_batch_edit() and editing))
         self.apply_engraving_button.setEnabled(printable and not self.busy)
         retry_engraving = self.result and any(
             warning.startswith("Name engraving could not be applied safely.") for warning in self.result.warnings
@@ -1456,6 +1593,16 @@ class MainWindow(QMainWindow):
             if can_remove_engraving else "זמין כשיש עותק זמני של המודל לפני החריטה."
         )
         self.pick_engraving_position.setEnabled(printable and not self.busy)
+        self.drag_engraving.setEnabled(printable and not self.busy)
+        self.add_tooth_button.setEnabled(printable and not self.busy)
+        self.remove_tooth_button.setVisible(bool(printable and printable_mesh.metadata.get("attached_crowns")))
+        self.remove_tooth_button.setEnabled(bool(printable and not self.busy and any(
+            printable_mesh.metadata.get("crown_overlaps", ()))))
+        self.remove_tooth_button.setToolTip("זמין לשיניים שנוספו עם נתוני שחזור של המשטח שמתחתיהן.")
+        if not printable or self.busy:
+            self.drag_engraving.setChecked(False)
+            self._dragging_engraving = False
+            self._tooth_pick = None
         self.reset_engraving_position.setEnabled(printable and not self.busy)
         if not printable:
             self.pick_engraving_position.setChecked(False)
@@ -1525,7 +1672,7 @@ class MainWindow(QMainWindow):
         if tool is not None:
             self.pick_engraving_position.setChecked(False)
         target = self._printable_target(include_draft=True)
-        if tool == "smooth" and self._printable_target() is None:
+        if tool == "smooth" and target is None:
             self.smooth_selection_button.setChecked(False)
             return
         if tool is not None and target is not None and self.scan_edit_state is None:
@@ -1556,6 +1703,7 @@ class MainWindow(QMainWindow):
         self.shift_hint.setVisible(tool in {"brush", "smooth"} or (tool == "lasso" and target is None))
         self.smooth_strength.setVisible(tool == "smooth")
         self.smooth_mode.setVisible(tool == "smooth")
+        self.lasso_visible_only.setVisible(tool == "lasso")
         self.last_brush_stroke_point = None
         self.brush_stroke_button = None
         self.smooth_stroke_faces = None
@@ -1587,6 +1735,7 @@ class MainWindow(QMainWindow):
             self.mesh_actor.mapper.dataset = _to_polydata(
                 target, face_limit=len(target.faces), clean_points=False, consistent_normals=False,
             )
+            self._apply_model_color()
         # Cleanup clicks are intercepted by the Qt event filter. Right-drag
         # remains available for rotation and middle/Shift-right for panning.
         self.plotter.enable_custom_trackball_style(
@@ -1620,9 +1769,149 @@ class MainWindow(QMainWindow):
     def _start_margin_drag(self, enabled):
         self.margin_drag = None
         if enabled:
+            self.draw_cut_button.setChecked(False)
             self.stage_combo.setCurrentText("Cut comparison")
             self.edit_margin_button.setChecked(True)
-            self.statusBar().showMessage("במבט צד גרור את הקו הצהוב. למעלה מקצר את מרווח החניכיים.")
+            self.statusBar().showMessage("החזק Shift וגרור את הקו הצהוב. לסיום לחץ החל תיקונים מקומיים.")
+
+    def _start_tooth_marking(self, enabled):
+        if enabled:
+            self.stage_combo.setCurrentText("Detected teeth")
+            self.edit_tooth_button.setChecked(True)
+            self.statusBar().showMessage("עם Shift, לחץ שמאל לשן או ימין לחניכיים. לסיום לחץ החל תיקונים מקומיים.")
+
+    def _prepare_batch_cut_edit(self):
+        if self.busy or self.worker_thread is not None or self.active_batch_review is None:
+            return
+        if self._has_unsaved_batch_edit():
+            QMessageBox.information(self, "Cut editing", "אשר או בטל את העריכה הנוכחית לפני בנייה מהסריקה.")
+            return
+        self.build_after_source_load = "batch_cut"
+        self.load_scan(self.active_batch_review[1].source, review_source=True)
+
+    def _mark_local_tooth(self, event):
+        if event.type() == QEvent.Type.MouseMove:
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier and not event.buttons():
+                point = self._viewport_surface_points([self._event_to_display(event.position())])[0]
+                if point is not None:
+                    self._draw_brush_cursor(point)
+                    return True
+            if self.plotter.remove_actor("brush_cursor", render=False):
+                self.plotter.render()
+            return False
+        if event.type() != QEvent.Type.MouseButtonPress or event.button() not in (
+            Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton
+        ) or not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            return False
+        self.mesh_actor.SetPickable(True)
+        try:
+            point = self._pick_display_point(self._event_to_display(event.position()))
+        finally:
+            self.mesh_actor.SetPickable(False)
+        if point is not None:
+            self.pending_tooth_edits.append((*map(float, point), self.brush_radius.value(),
+                                            event.button() == Qt.MouseButton.LeftButton))
+            self._draw_local_cut_edits()
+            self._update_edit_controls()
+        return True
+
+    def _clear_local_cut_edits(self):
+        self.pending_margin_edits.clear()
+        self.pending_tooth_edits.clear()
+        self.pending_cut_strokes.clear()
+        self.cut_stroke = None
+        self.margin_drag = None
+        self.plotter.remove_actor("local_margin_preview", render=False)
+        self.plotter.remove_actor("local_tooth_preview")
+        self.plotter.remove_actor("drawn_cut_preview")
+        self._update_edit_controls()
+
+    def _apply_local_cut_edits(self):
+        self.create_model(margin_edits=tuple(self.pending_margin_edits),
+                          tooth_edits=tuple(self.pending_tooth_edits), cut_strokes=tuple(self.pending_cut_strokes))
+
+    def _start_cut_drawing(self, enabled):
+        self.cut_stroke = None
+        if enabled:
+            self.stage_combo.setCurrentText("Cut comparison")
+            self.edit_margin_button.setChecked(False)
+            self.draw_cut_button.setChecked(True)
+            self.statusBar().showMessage("צייר על המשטח עם Shift ולחיצה שמאלית. בסיום לחץ החל תיקונים מקומיים.")
+
+    def _draw_cut_event(self, event):
+        kind = event.type()
+        if kind == QEvent.Type.MouseButtonRelease and self.cut_stroke is not None:
+            if len(self.cut_stroke) > 1:
+                self.pending_cut_strokes.append(tuple(self.cut_stroke))
+            self.cut_stroke = None
+            self._draw_cut_strokes()
+            self._update_edit_controls()
+            return True
+        if not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            return False
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            self.cut_stroke = []
+        elif kind != QEvent.Type.MouseMove or self.cut_stroke is None:
+            return False
+        hit = self._viewport_surface_points([self._event_to_display(event.position())])[0]
+        outline = self.process_preview_views["Cut comparison"][1]
+        if hit is not None and outline is not None and outline.n_points:
+            rim = outline.points
+            nearest = rim[np.argmin(np.linalg.norm(rim - hit, axis=1))]
+            if np.linalg.norm(nearest - hit) < 5 and (
+                not self.cut_stroke or np.linalg.norm(nearest - self.cut_stroke[-1][:3]) >= 0.4
+            ):
+                self.cut_stroke.append((*map(float, nearest), float(np.clip(hit[2] - nearest[2], -3, 3)),
+                                        *map(float, hit[:2])))
+                self._draw_cut_strokes()
+        return True
+
+    def _draw_cut_strokes(self):
+        strokes = [*self.pending_cut_strokes, self.cut_stroke or ()]
+        lines = []
+        for stroke in strokes:
+            if len(stroke):
+                points = np.array(stroke)
+                if points.shape[1] >= 6:
+                    points[:, :2] = points[:, 4:6]
+                points[:, 2] += points[:, 3]
+                lines.append(pv.lines_from_points(points[:, :3]) if len(points) > 1 else pv.PolyData(points[:, :3]))
+        if lines:
+            self._draw_editor_overlay("drawn_cut_preview", pv.merge(lines, merge_points=False), "#32f4ff", 5)
+            self.plotter.render()
+        else:
+            self.plotter.remove_actor("drawn_cut_preview")
+
+    def _draw_local_cut_edits(self, dragging=None):
+        if self.current_stage_name == "Cut comparison":
+            self._draw_cut_strokes()
+            outline = self.process_preview_views["Cut comparison"][1]
+            edits = [*self.pending_margin_edits, *([dragging] if dragging is not None else [])]
+            if outline is None or not edits:
+                return
+            line = outline.copy()
+            displacement = np.zeros(line.n_points)
+            for x, y, z, delta in edits:
+                radius = np.linalg.norm(outline.points - (x, y, z), axis=1) / 6
+                displacement += delta * np.maximum(0, 1 - radius**2)**2
+            line.points[:, 2] += np.clip(displacement, -3, 3)
+            self._draw_editor_overlay("local_margin_preview", line, "#32f4ff", 4)
+            self.plotter.render()
+        elif self.current_stage_name == "Detected teeth" and self.pending_tooth_edits:
+            surface = self.process_preview_views["Detected teeth"][0]
+            centers = surface.cell_centers().points
+            labels = np.full(surface.n_cells, -1)
+            for x, y, z, radius, is_tooth in self.pending_tooth_edits:
+                labels[np.linalg.norm(centers - (x, y, z), axis=1) <= radius] = int(is_tooth)
+            if np.any(labels >= 0):
+                patch = surface.extract_cells(labels >= 0)
+                colors = np.where(labels[labels >= 0, None] == 1, [29, 149, 202], [225, 138, 156]).astype(np.uint8)
+                patch.cell_data["Correction"] = colors
+                self.plotter.add_mesh(patch, scalars="Correction", rgb=True, preference="cell", show_scalar_bar=False,
+                                      name="local_tooth_preview", pickable=False, reset_camera=False)
+                mapper = self.plotter.renderer.actors["local_tooth_preview"].mapper
+                mapper.SetResolveCoincidentTopologyToPolygonOffset()
+                mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(-2, -2)
 
     def _margin_drag_event(self, event):
         kind = event.type()
@@ -1634,7 +1923,7 @@ class MainWindow(QMainWindow):
         screen = self._event_to_display(event.position())
         renderer = self.plotter.renderer
         if kind == QEvent.Type.MouseButtonPress:
-            if event.button() != Qt.MouseButton.LeftButton:
+            if event.button() != Qt.MouseButton.LeftButton or not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
                 return False
             picker = vtkCellPicker()
             picker.SetTolerance(0.004)
@@ -1663,23 +1952,63 @@ class MainWindow(QMainWindow):
             return True
         if self.margin_drag is None:
             return False
+        if kind == QEvent.Type.MouseMove and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            self.margin_drag = None
+            self.plotter.remove_actor("local_margin_preview", render=False)
+            self._draw_local_cut_edits()
+            self.plotter.render()
+            return False
         center, start, axis = self.margin_drag
         delta = float(np.clip((screen - start) @ axis / (axis @ axis), -3, 3))
+        edit = (*map(float, center), delta)
         if kind == QEvent.Type.MouseMove:
-            line = outline.copy()
-            radius = np.linalg.norm(line.points - center, axis=1) / 6
-            line.points[:, 2] += delta * np.maximum(0, 1 - radius**2)**2
-            self.plotter.add_mesh(line, name="local_margin_preview", color="cyan", line_width=4, pickable=False)
+            self._draw_local_cut_edits(edit)
             self.statusBar().showMessage(f"שינוי מקומי משוער {delta:+.1f} מ״מ")
         elif event.button() == Qt.MouseButton.LeftButton:
             self.plotter.remove_actor("local_margin_preview")
             self.margin_drag = None
-            self.edit_margin_button.setChecked(False)
             if abs(delta) >= 0.1:
-                self.create_model(margin_edit=(*map(float, center), delta))
+                self.pending_margin_edits.append(edit)
+            self._draw_local_cut_edits()
+            self._update_edit_controls()
         return True
 
     def eventFilter(self, watched, event):
+        in_view = hasattr(self, "plotter") and watched is self.plotter.interactor and not self.busy
+        if (in_view and self._tooth_pick is not None and event.type() == QEvent.Type.MouseButtonPress
+                and event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+            if event.button() == Qt.MouseButton.RightButton:
+                self._tooth_pick = None
+                self.plotter.remove_actor("tooth_anchors")
+                return True
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._pick_tooth_anchor(event.position())
+                return True
+        if in_view and self._crown_gizmo is not None:
+            gizmo = self._crown_gizmo
+            kind = event.type()
+            if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                if gizmo.begin(self._event_to_display(event.position())):
+                    return True
+            elif gizmo.drag is not None and kind == QEvent.Type.MouseMove:
+                gizmo.move(self._event_to_display(event.position()))
+                return True
+            elif gizmo.drag is not None and kind == QEvent.Type.MouseButtonRelease:
+                gizmo.draw()
+                self.plotter.render()
+                return True
+            elif kind == QEvent.Type.MouseMove:
+                gizmo.hover(self._event_to_display(event.position()))
+            elif kind == QEvent.Type.Leave:
+                gizmo.hover(None)
+        if in_view and self.drag_engraving.isChecked() and self._engraving_drag_event(event):
+            return True
+        if (in_view and self.edit_tooth_button.isChecked() and self.current_stage_name == "Detected teeth"
+                and self._mark_local_tooth(event)):
+            return True
+        if (in_view and self.draw_cut_button.isChecked() and self.current_stage_name == "Cut comparison"
+                and self._draw_cut_event(event)):
+            return True
         if (not self.busy and hasattr(self, "plotter") and watched is self.plotter.interactor
                 and self.edit_margin_button.isChecked() and self.current_stage_name == "Cut comparison"
                 and self._margin_drag_event(event)):
@@ -1809,8 +2138,18 @@ class MainWindow(QMainWindow):
     def _restore_smooth_display(self):
         if self.smooth_original_display is not None:
             self.mesh_actor.mapper.dataset = self.smooth_original_display
+            self._apply_model_color()
             self.smooth_original_display = None
         self.live_smooth = None
+
+    def _enable_volume_brush(self):
+        self.smooth_mode.setCurrentIndex(self.smooth_mode.findData("add"))
+        self._set_edit_tool("smooth")
+
+    def _start_smooth_tool(self, checked):
+        if checked and self.smooth_mode.currentData() == "add":
+            self.smooth_mode.setCurrentIndex(self.smooth_mode.findData("smooth"))
+        self._set_edit_tool("smooth" if checked else None)
 
     def _finish_smooth_stroke(self) -> None:
         stroke = self.smooth_stroke_faces
@@ -1820,11 +2159,14 @@ class MainWindow(QMainWindow):
         self.last_brush_stroke_point = None
         if not stroke:
             return
-        if not self.smooth_stroke_changed and (self.live_smooth.has_editable_interior or self.smooth_mode.currentData() == "flatten"):
+        mode = self.smooth_mode.currentData()
+        if not self.smooth_stroke_changed and (mode in {"add", "flatten"} or self.live_smooth.has_editable_interior
+                                               or self._has_open_printable_draft()):
             self.cleanup_status.setText("אין שינוי נראה לעין. נסה לשנות את רדיוס המברשת או את העוצמה.")
             return
         vertices = self.live_smooth.surface.points.copy() if self.smooth_stroke_changed else None
-        self._start_printable_edit(np.asarray(sorted(stroke), dtype=np.int64), smooth=True, smoothed_vertices=vertices)
+        self._start_printable_edit(np.asarray(sorted(stroke), dtype=np.int64), smooth=True, smoothed_vertices=vertices,
+                                   operation="add_volume" if mode == "add" else None)
 
     def _apply_smooth_dab(self, selected, point) -> bool:
         if not len(selected):
@@ -1835,10 +2177,12 @@ class MainWindow(QMainWindow):
             self.live_smooth = LiveSmoothBrush(self.printable_edit_mesh)
             self.smooth_original_display = self.mesh_actor.mapper.dataset
             self.mesh_actor.mapper.dataset = self.live_smooth.surface
+            self._apply_model_color()
         self.smooth_stroke_faces.update(selected)
         changed = self.live_smooth.dab(
             selected, self.smooth_strength.value() / 100, self.brush_radius.value(),
-            shrink=self.smooth_mode.currentData() == "shrink", flatten=self.smooth_mode.currentData() == "flatten", center=point,
+            shrink=self.smooth_mode.currentData() == "shrink", flatten=self.smooth_mode.currentData() == "flatten",
+            add=self.smooth_mode.currentData() == "add", center=point,
         )
         self.smooth_stroke_changed |= changed
         return changed
@@ -1896,6 +2240,11 @@ class MainWindow(QMainWindow):
         elif event_type != QEvent.Type.MouseMove or event.buttons() & (Qt.MouseButton.RightButton | Qt.MouseButton.MiddleButton):
             return False
 
+        now = time.monotonic()
+        if event_type == QEvent.Type.MouseMove and now - self.last_brush_event_time < (0.04 if stroke is not None else 0.02):
+            return True
+        self.last_brush_event_time = now
+
         point = self._pick_display_point(self._event_to_display(event.position()))
         if point is None:
             self.plotter.remove_actor("brush_cursor", render=True)
@@ -1907,14 +2256,11 @@ class MainWindow(QMainWindow):
             self.shrink_flow_faces = None
             if self.smooth_mode.currentData() != "smooth" and not self.shrink_flow_timer.isActive():
                 self.shrink_flow_timer.start()
-            now = time.monotonic()
-            if event_type != QEvent.Type.MouseMove or now - self.last_brush_event_time >= 0.04:
-                self.last_brush_event_time = now
-                self._ensure_manual_spatial_index()
-                selected = self._brush_face_ids(point, previous=self.last_brush_stroke_point)
-                selected = selected[self.printable_editable_faces[selected]]
-                self._apply_smooth_dab(selected, point)
-                self.last_brush_stroke_point = point.copy()
+            self._ensure_manual_spatial_index()
+            selected = self._brush_face_ids(point, previous=self.last_brush_stroke_point)
+            selected = selected[self.printable_editable_faces[selected]]
+            self._apply_smooth_dab(selected, point)
+            self.last_brush_stroke_point = point.copy()
         self._draw_brush_cursor(point)
         return stroke is not None
 
@@ -1936,6 +2282,8 @@ class MainWindow(QMainWindow):
         picker = self.brush_picker
         data = self.mesh_actor.mapper.dataset
         mutable = self.live_smooth is not None and data is self.live_smooth.surface
+        if mutable:
+            return self._viewport_surface_points(np.asarray([screen_point]))[0]
         target = (self.mesh_actor, data, mutable)
         if (self.picker_target is None or self.picker_target[0] is not target[0]
                 or self.picker_target[1] is not data or self.picker_target[2] != mutable):
@@ -1958,6 +2306,32 @@ class MainWindow(QMainWindow):
             return None
         return np.asarray(picker.GetPickPosition(), dtype=float)
 
+    def _viewport_surface_points(self, pixels):
+        window = self.plotter.render_window
+        width, height = window.GetSize()
+        pixels = np.rint(pixels).astype(int)
+        valid = (pixels >= 0).all(axis=1) & (pixels < (width, height)).all(axis=1)
+        points = [None] * len(pixels)
+        if not valid.any():
+            return points
+        x0, y0 = pixels[valid].min(axis=0)
+        x1, y1 = pixels[valid].max(axis=0)
+        buffer = vtkFloatArray()
+        if not window.GetZbufferData(int(x0), int(y0), int(x1), int(y1), buffer):
+            return points
+        depth = vtk_to_numpy(buffer).reshape(y1 - y0 + 1, x1 - x0 + 1)
+        renderer = self.plotter.renderer
+        for i in np.flatnonzero(valid):
+            x, y = map(int, pixels[i])
+            z = float(depth[y - y0, x - x0])
+            if z < 1:
+                renderer.SetDisplayPoint(x, y, z)
+                renderer.DisplayToWorld()
+                world = np.asarray(renderer.GetWorldPoint())
+                if world[3] != 0:
+                    points[i] = world[:3] / world[3]
+        return points
+
     def _draw_brush_cursor(self, center: np.ndarray) -> None:
         direction = np.asarray(self.plotter.camera.direction, dtype=float)
         up = np.asarray(self.plotter.camera.up, dtype=float)
@@ -1968,6 +2342,22 @@ class MainWindow(QMainWindow):
         right /= norm
         screen_up = np.cross(right, direction)
         screen_up /= max(float(np.linalg.norm(screen_up)), 1e-9)
+        surface_cursor = self.edit_tool == "smooth" or self.current_stage_name == "Detected teeth"
+        if surface_cursor:
+            # A ring in the local tangent plane foreshortens with the actual surface.
+            renderer = self.plotter.renderer
+            renderer.SetWorldPoint(*center, 1.)
+            renderer.WorldToDisplay()
+            pixel = np.array(renderer.GetDisplayPoint()[:2])
+            nearby = self._viewport_surface_points(pixel + np.array([[-4, 0], [4, 0], [0, -4], [0, 4]]))
+            if all(hit is not None and np.linalg.norm(hit - center) < 2 for hit in nearby):
+                normal = np.cross(nearby[1] - nearby[0], nearby[3] - nearby[2])
+                size = np.linalg.norm(normal)
+                if size > 1e-9 and abs(normal @ direction) / size > 0.2:
+                    normal /= size
+                    right = np.cross(screen_up, normal)
+                    right /= max(np.linalg.norm(right), 1e-9)
+                    screen_up = np.cross(normal, right)
         angles = np.linspace(0.0, 2.0 * np.pi, 65)[:-1]
         radius = self.brush_radius.value()
         points = center + radius * (
@@ -1975,13 +2365,57 @@ class MainWindow(QMainWindow):
         )
         actor = self.plotter.renderer.actors.get("brush_cursor")
         color = "#087f8c" if self.edit_tool == "smooth" else "#ff7a00"
-        if actor is None:
+        if surface_cursor:
+            renderer = self.plotter.renderer
+            pixels = []
+            for point in points:
+                renderer.SetWorldPoint(*point, 1.)
+                renderer.WorldToDisplay()
+                pixels.append(renderer.GetDisplayPoint()[:2])
+            samples = self._viewport_surface_points(pixels)
+            depth_limit = min(2., max(0.6, radius * 0.45))
+            valid = np.array([point is not None and abs((point - center) @ direction) <= depth_limit for point in samples])
+            surface_points = np.asarray([hit if ok else point
+                                         for hit, point, ok in zip(samples, points, valid, strict=True)])
+            indices = np.arange(len(points))
+            cursor = pv.PolyData(surface_points, lines=np.c_[np.full(len(points), 2), indices,
+                                                           (indices + 1) % len(points)].ravel())
+            cursor.cell_data["Cursor RGB"] = np.where((valid & np.roll(valid, -1))[:, None],
+                                                     [73, 240, 250], [150, 183, 191]).astype(np.uint8)
+            self._draw_editor_overlay("brush_cursor", cursor, "#49f0fa", 3, colors="Cursor RGB")
+            self.plotter.render()
+            return
+        if actor is None or isinstance(actor, vtkActor2D):
             self.plotter.add_mesh(pv.lines_from_points(points, close=True), name="brush_cursor",
                                   pickable=False, color=color, line_width=3, lighting=False, render=False)
         else:
             actor.mapper.dataset.points[:] = points
             actor.prop.color = color
         self.plotter.render()
+
+    def _draw_editor_overlay(self, name, geometry, color, width, *, colors=None):
+        renderer = self.plotter.renderer
+        actor = renderer.actors.get(name)
+        if not isinstance(actor, vtkActor2D):
+            actor = vtkActor2D()
+            coordinates = vtkCoordinate()
+            coordinates.SetCoordinateSystemToWorld()
+            mapper = vtkPolyDataMapper2D()
+            mapper.SetTransformCoordinate(coordinates)
+            actor.SetMapper(mapper)
+            actor.SetUseBounds(False)
+            renderer.add_actor(actor, name=name, render=False, pickable=False)
+        mapper = actor.GetMapper()
+        mapper.SetInputData(geometry)
+        mapper.SetScalarVisibility(colors is not None)
+        if colors is not None:
+            mapper.SetScalarModeToUseCellFieldData()
+            mapper.SelectColorArray(colors)
+            mapper.SetColorModeToDirectScalars()
+        prop = actor.GetProperty()
+        prop.SetColor(pv.Color(color).float_rgb)
+        prop.SetLineWidth(width)
+        prop.SetPointSize(width + 3)
 
     def _brush_face_ids(
         self, picked: np.ndarray, previous: np.ndarray | None = None
@@ -2077,19 +2511,17 @@ class MainWindow(QMainWindow):
             inside ^= crossing
             previous = index
         selected = np.flatnonzero(self.active_face_mask & valid & inside)
-        if self.scan_edit_state is not None and len(selected):
-            window = self.plotter.render_window
-            depth_buffer = vtkFloatArray()
-            if not window.GetZbufferData(0, 0, width - 1, height - 1, depth_buffer):
-                self.cleanup_status.setText("לא ניתן לקרוא את עומק התצוגה. אפשר לסמן עם Brush.")
-                return
-            depth = vtk_to_numpy(depth_buffer).reshape(height, width)
-            pixels = np.floor(projected[selected]).astype(int)
-            pixels = np.clip(pixels, [0, 0], [width - 1, height - 1])
-            face_depth = 0.5 * (clip[selected, 2] / divisor[selected] + 1.0)
-            selected = selected[face_depth <= depth[pixels[:, 1], pixels[:, 0]] + 0.001]
+        selected = self._lasso_visible_faces(selected)
         self._clear_lasso_visuals(clear_points=True)
         self._mark_faces(selected, "Lasso")
+
+    def _lasso_visible_faces(self, selected):
+        if not len(selected) or not self.lasso_visible_only.isChecked():
+            return selected
+        camera = self.plotter.camera
+        return visible_face_ids(self.display_vertices, self.edit_faces, self.active_face_mask, selected,
+                                np.asarray(camera.position), np.asarray(camera.direction),
+                                parallel=bool(camera.GetParallelProjection()))
 
     def _on_manual_pick(self, point: np.ndarray) -> None:
         if point is None or self.active_face_mask is None or self.display_face_centers is None:
@@ -2174,15 +2606,11 @@ class MainWindow(QMainWindow):
             j = i
         depth_limit = max(self.brush_radius.value() * 2.0, 4.0)
         selected = np.flatnonzero(self.active_face_mask & inside & (depth <= depth_limit))
+        selected = self._lasso_visible_faces(selected)
         self._clear_lasso_visuals(clear_points=True)
         self._mark_faces(selected, "Lasso")
 
     def _mark_faces(self, face_ids: np.ndarray, tool_name: str) -> None:
-        if self.printable_editable_faces is not None and len(face_ids):
-            face_ids = face_ids[self.printable_editable_faces[face_ids]]
-            if not len(face_ids):
-                self.cleanup_status.setText("שפת הבסיס מוגנת. סמן אזור מעט מעל התחתית.")
-                return
         if self.pending_face_mask is None or not len(face_ids):
             self.cleanup_status.setText(f"{tool_name}: לא נמצא אזור לסימון. נסה שוב.")
             return
@@ -2196,6 +2624,10 @@ class MainWindow(QMainWindow):
             action = "לחץ Delete marked area בסיום."
         elif self._has_open_printable_draft():
             action = "לחץ Delete only בסיום."
+        elif self.printable_editable_faces is not None and np.any(
+            self.pending_face_mask & ~self.printable_editable_faces
+        ):
+            action = "הסימון נוגע בתחתית. Delete only ימחק אותו וישאיר פתח לעריכה."
         else:
             action = "בחר Delete only או Delete & fill."
         self.cleanup_status.setText(f"{tool_name}: מסומנים באדום {count:,} משולשים. {action}")
@@ -2293,10 +2725,13 @@ class MainWindow(QMainWindow):
             label = f"Opening {index}" if len(paths) == 1 else f"Junction {index} · {len(paths)} touching openings"
             labels.append(f"{label} · {perimeter:.1f} mm perimeter")
 
-        def highlight(label):
-            if label not in labels:
+        def highlight():
+            selected = opening.selectedIndexes()
+            if not selected:
+                self.plotter.remove_actor("hole_outline")
                 return
-            paths = [pv.lines_from_points(points, close=True) for points in outlines[labels.index(label)]]
+            paths = [pv.lines_from_points(points, close=True)
+                     for row in selected for points in outlines[row.row()]]
             self.plotter.add_mesh(paths[0] if len(paths) == 1 else pv.merge(paths, merge_points=False),
                                   color="#ffbd29", name="hole_outline", line_width=6,
                                   pickable=False, lighting=False, reset_camera=False)
@@ -2304,32 +2739,36 @@ class MainWindow(QMainWindow):
         dialog = QDialog(self)
         dialog.setWindowTitle("Find & fill hole")
         form = QFormLayout(dialog)
-        form.addRow(QLabel("בחר את השפה הצהובה שתרצה לסגור."))
-        opening = QComboBox(dialog)
+        form.addRow(QLabel("בחר פתח אחד או כמה. אפשר לבחור כמה עם Ctrl או Shift."))
+        opening = QListWidget(dialog)
         opening.addItems(labels)
-        opening.currentTextChanged.connect(highlight)
+        opening.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        opening.itemSelectionChanged.connect(highlight)
         form.addRow("Opening", opening)
         method = QComboBox(dialog)
         method.addItem("Automatic", "fill_hole")
         method.addItem("Flat fill", "flat_fill_hole")
         form.addRow("Fill type", method)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Fill selected hole")
+        apply = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        apply.setText("Fill selected holes")
+        opening.itemSelectionChanged.connect(lambda: apply.setEnabled(bool(opening.selectedIndexes())))
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
-        highlight(labels[0])
+        opening.setCurrentRow(0)
         try:
             accepted = dialog.exec() == QDialog.DialogCode.Accepted
         finally:
             self.plotter.remove_actor("hole_outline", render=True)
         if accepted:
-            self._start_printable_edit(groups[opening.currentIndex()], smooth=False, operation=method.currentData())
+            self._start_printable_edit([groups[row.row()] for row in opening.selectedIndexes()],
+                                       smooth=False, operation=method.currentData())
 
     def _start_printable_edit(self, selected, *, smooth, engraving=None, smoothed_vertices=None, operation=None):
         from time import perf_counter
 
-        target = self._printable_target(include_draft=operation is not None)
+        target = self._printable_target(include_draft=operation is not None or smooth)
         if target is None or self.printable_edit_thread is not None:
             return
         for name in ("closure_candidate", "closure_rim", "closure_contact"):
@@ -2340,12 +2779,15 @@ class MainWindow(QMainWindow):
             target, options = engraving
             stage = "Applying engraving to printable model"
         else:
-            if self.printable_edit_mesh is not None and operation not in {"fill_hole", "flat_fill_hole"}:
+            if self.printable_edit_mesh is not None and operation not in {"fill_hole", "flat_fill_hole", "add_tooth", "remove_tooth"}:
                 target = self.printable_edit_mesh
             options = None
             stages = {
                 "delete_only": "Deleting marked triangles", "fill_hole": "Filling the selected hole",
                 "flat_fill_hole": "Filling the selected hole · Flat fill",
+                "add_tooth": "Attaching the library crown",
+                "remove_tooth": "Removing the library crown",
+                "add_volume": "Validating volume added with the brush",
             }
             stage = stages.get(operation, "Smoothing the brushed area" if smooth else "Closing the marked cut")
         self.printable_edit_timing = stage, perf_counter()
@@ -2384,6 +2826,9 @@ class MainWindow(QMainWindow):
         self.printable_undo.append((self.result.final_mesh, self.result.report))
         self.printable_undo = self.printable_undo[-5:]
         self.printable_redo.clear()
+        clean = getattr(self.printable_edit_worker, "updated_clean_base", None)
+        if clean is not None:
+            self.engraving_sources[id(mesh)] = clean
         engraved = self.printable_edit_worker is not None and self.printable_edit_worker.engraving is not None
         if engraved:
             base = self.printable_edit_worker.mesh
@@ -2397,6 +2842,11 @@ class MainWindow(QMainWindow):
             ]
         self._set_printable_version(mesh, report, preview)
         operation = self.printable_edit_worker.operation if self.printable_edit_worker is not None else None
+        if operation in {"add_tooth", "remove_tooth"}:
+            status = "השן צורפה למודל." if operation == "add_tooth" else "השן שנוספה הוסרה והמשטח באזור שוחזר."
+            self.cleanup_status.setText(f"{status} אפשר לשמור או לבטל באמצעות Undo.")
+            self._archive_standalone_result()
+            return
         if operation == "delete_only":
             status = f"נמחקו {mesh.metadata['marked_faces_applied']:,} משולשים."
             if report.boundary_edges:
@@ -2477,7 +2927,18 @@ class MainWindow(QMainWindow):
         self.cleanup_status.setText(error)
         self.progress_text.setText("Printable edit could not be applied")
         worker = self.printable_edit_worker
-        if worker is not None and not worker.smooth and worker.engraving is None:
+        if (worker is not None and worker.engraving is not None and not worker.engraving.get("freehand")
+                and error.startswith("Automatic engraving could not fit")):
+            box = QMessageBox(QMessageBox.Icon.Information, "מיקום החריטה",
+                              "המיקום האוטומטי לא התאים לכל הכיתוב. אפשר לבחור את מרכז השם על הדופן ולחרוט את החלק שנוגע במודל.",
+                              parent=self)
+            pick = box.addButton("בחר מיקום על המודל", QMessageBox.ButtonRole.ActionRole)
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            if box.clickedButton() is pick:
+                self.pick_engraving_position.setChecked(True)
+        elif (worker is not None and not worker.smooth and worker.engraving is None
+              and worker.operation not in {"add_tooth", "remove_tooth"}):
             box = QMessageBox(QMessageBox.Icon.Warning, "Printable model edit", error, parent=self)
             box.addButton(QMessageBox.StandardButton.Ok)
             save = box.addButton("שמור מקרה לבדיקה…", QMessageBox.ButtonRole.ActionRole)
@@ -2486,7 +2947,8 @@ class MainWindow(QMainWindow):
                 path, _ = QFileDialog.getSaveFileName(self, "שמור רשת וסימון לבדיקה", "cut_repair_case.npz",
                                                       "Repair case (*.npz)")
                 if path:
-                    rings = worker.selected if worker.operation in {"fill_hole", "flat_fill_hole"} else [worker.selected]
+                    rings = ([ring for group in worker.selected for ring in group]
+                             if worker.operation in {"fill_hole", "flat_fill_hole"} else [worker.selected])
                     try:
                         with open(path, "wb") as stream:
                             np.savez_compressed(stream, vertices=np.asarray(worker.mesh.vertices),
@@ -2753,8 +3215,11 @@ class MainWindow(QMainWindow):
         self.load_worker = LoadWorker(
             str(artifact), prepared=prepared or (batch_review is not None and not bool(batch_review[1].error)),
             diagnostic=diagnostic, catalog_entry=catalog_entry, model_type=model_type, engraving_base=engraving_base,
-            allow_open=prepared and batch_review is None and catalog_entry is None,
+            allow_open=(prepared and batch_review is None and catalog_entry is None)
+                       or bool(batch_review and batch_review[1].open_edit_draft),
         )
+        self.load_worker.raw_scan = review_source and self.build_after_source_load == "batch_cut"
+        self.load_worker.batch_edit_draft = bool(batch_review and batch_review[1].open_edit_draft)
         self.load_worker.moveToThread(self.load_thread)
         self.load_thread.started.connect(self.load_worker.run)
         self.load_worker.progress.connect(self._on_progress)
@@ -2861,28 +3326,24 @@ class MainWindow(QMainWindow):
             return
         last_report = self.settings_store.value("last_batch_report", "", type=str)
         root = reports_folder()
-        entries = saved_batches(root, last_report=last_report, recent_reports=self._recent_batch_reports())
-        if not entries:
-            empty = QMessageBox(self)
-            empty.setWindowTitle("Open saved Batch")
-            empty.setText("There are no saved Batches available.")
-            from_file = empty.addButton("Open from file…", QMessageBox.ButtonRole.AcceptRole)
-            empty.addButton(QMessageBox.StandardButton.Cancel)
-            empty.exec()
-            if empty.clickedButton() is not from_file or self.busy or self.batch_thread is not None:
-                return
-            start = Path(last_report).parent if last_report and Path(last_report).parent.is_dir() else root
-            path, _ = QFileDialog.getOpenFileName(
-                self, "Open saved Batch from file", str(start), "Batch report (batch_report.json)",
-            )
-            if path and not self.busy and self.batch_thread is None:
-                self._load_saved_batch(Path(path), show=True)
-            return
-
+        skipped = {}
+        try:
+            watch_reports = self.watch_queue.recent_reports()
+        except (OSError, sqlite3.Error):
+            watch_reports = []
+        entries = saved_batches(root, last_report=last_report,
+                                recent_reports=[*self._recent_batch_reports(), *watch_reports], skipped=skipped)
         dialog = QDialog(self)
         dialog.setWindowTitle("Open saved Batch")
         dialog.resize(850, 420)
         layout = QVBoxLayout(dialog)
+        search = QLineEdit()
+        search.setPlaceholderText("Search by scan, date or Batch folder")
+        layout.addWidget(search)
+        if skipped:
+            notice = QLabel(f"{len(skipped)} Batch report(s) could not be opened. Hover for details.")
+            notice.setToolTip("\n".join(f"{path.parent.name}: {error}" for path, error in skipped.items()))
+            layout.addWidget(notice)
         table = QTableWidget(len(entries), 7)
         table.setHorizontalHeaderLabels(["Batch date", "First scan", "Models", "Ready", "Review", "Failed", "Exported"])
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -2910,6 +3371,20 @@ class MainWindow(QMainWindow):
         buttons = QHBoxLayout()
         delete = QPushButton("Delete Batch…")
         buttons.addWidget(delete)
+        from_file = QPushButton("Open from file…")
+        buttons.addWidget(from_file)
+        pending_report = None
+
+        def browse_report():
+            nonlocal pending_report
+            filename, _ = QFileDialog.getOpenFileName(
+                dialog, "Open saved Batch report", str(root), "Batch report (batch_report.json)",
+            )
+            if filename:
+                pending_report = Path(filename)
+                dialog.accept()
+
+        from_file.clicked.connect(browse_report)
         buttons.addStretch()
         open_batch = QPushButton("Open Batch")
         open_batch.setDefault(True)
@@ -2923,7 +3398,7 @@ class MainWindow(QMainWindow):
 
         def update_selection():
             row = table.currentRow()
-            selectable = 0 <= row < len(entries)
+            selectable = 0 <= row < len(entries) and not table.isRowHidden(row)
             open_batch.setEnabled(selectable)
             delete.setEnabled(selectable and entries[row][0].parent.name.startswith("DentalBatch_"))
 
@@ -2932,17 +3407,31 @@ class MainWindow(QMainWindow):
             if 0 <= row < len(entries) and self._delete_batch_entry(dialog, entries[row][0], entries[row][2]):
                 entries.pop(row)
                 table.removeRow(row)
-                if entries:
-                    table.selectRow(min(row, len(entries) - 1))
-                update_selection()
+                filter_entries(search.text())
+
+        def filter_entries(query):
+            query = query.strip().casefold()
+            first_visible = None
+            for row, (report, _, run) in enumerate(entries):
+                matches = (query in str(report.parent).casefold()
+                           or query in table.item(row, 0).text().casefold()
+                           or any(query in Path(item.source).name.casefold() for item in run.items))
+                table.setRowHidden(row, not matches)
+                if matches and first_visible is None:
+                    first_visible = row
+            table.setCurrentCell(first_visible if first_visible is not None else -1, 0)
+            update_selection()
 
         delete.clicked.connect(delete_selection)
+        search.textChanged.connect(filter_entries)
         table.currentItemChanged.connect(update_selection)
-        table.selectRow(0)
-        update_selection()
-        if dialog.exec() and not self.busy and self.batch_thread is None and table.currentRow() >= 0:
-            report, _, run = entries[table.currentRow()]
-            self._activate_saved_batch(report, run, show=True)
+        filter_entries("")
+        if dialog.exec() and not self.busy and self.batch_thread is None:
+            if pending_report is not None:
+                self._load_saved_batch(pending_report, show=True)
+            elif table.currentRow() >= 0:
+                report, _, run = entries[table.currentRow()]
+                self._activate_saved_batch(report, run, show=True)
 
     def _delete_batch_entry(self, parent, report, run):
         folder = run.folder
@@ -2983,6 +3472,11 @@ class MainWindow(QMainWindow):
         return True
 
     def _close_deleted_batch_model(self):
+        if self._tooth_editor is not None:
+            self._tooth_editor.reject()
+        self.pending_margin_edits.clear()
+        self.pending_tooth_edits.clear()
+        self.pending_cut_strokes.clear()
         self._leave_printable_tools()
         self._set_edit_tool(None)
         self.active_batch_review = None
@@ -3004,6 +3498,7 @@ class MainWindow(QMainWindow):
         self.stage_combo.clear()
         self.stage_combo.setEnabled(False)
         self.file_label.setText("No scan loaded")
+        self.color_model.setEnabled(False)
         self._load_engraving_name()
         self._show_recognition_counts([])
         self._reset_engraving_placement()
@@ -3062,19 +3557,110 @@ class MainWindow(QMainWindow):
 
     def _configure_watch(self):
         try:
-            config = self.watch_queue.configuration()
-            folder = QFileDialog.getExistingDirectory(self, "Folder to watch", str(config[0]) if config else "")
-            if not folder:
-                return
-            settings = self._settings(batch=True)
-            settings.validate()
-            self.watch_queue.configure(folder, settings)
-            start_background()
+            config = self.watch_queue.configuration(with_destination=True)
+            settings = ModelSettings(**config[1]) if config else self._settings(batch=True)
         except Exception as error:
             QMessageBox.warning(self, "Folder watch", str(error))
             return
-        self.watch_paused = False
-        self.statusBar().showMessage(f"Watching {folder} with the current model settings.")
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Watch settings / הגדרות מעקב")
+        dialog.resize(640, 650)
+        layout = QVBoxLayout(dialog)
+        paths = QFormLayout()
+        layout.addLayout(paths)
+
+        def directory_field(label, initial):
+            row = QHBoxLayout()
+            field = QLineEdit(str(initial))
+            browse = QPushButton("Browse…")
+            def choose():
+                path = QFileDialog.getExistingDirectory(dialog, label, field.text())
+                if path:
+                    field.setText(path)
+            browse.clicked.connect(choose)
+            row.addWidget(field)
+            row.addWidget(browse)
+            paths.addRow(label, row)
+            return field
+
+        source = directory_field("Watch folder / תיקיית מעקב", config[0] if config else "")
+        export = directory_field("Export folder / תיקיית ייצוא", config[2] if config else self.watch_queue.storage / "watch-runs")
+        layout.addWidget(QLabel("הגדרות עיבוד לקבצים הבאים שייכנסו לתור"))
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        panel = QWidget()
+        form = QFormLayout(panel)
+        scroll.setWidget(panel)
+        layout.addWidget(scroll)
+        fields = {}
+        choices = {"model_type": ["Full Base", "Horseshoe", "Hollow"], "engraving_side": ["both", "left", "right"]}
+        optional = {"model_height_mm", "trim_height_mm", "gingival_margin_mm", "engraving_height_mm"}
+        for key, value in asdict(settings).items():
+            if key in {"source_is_oriented", "local_margin_edits", "local_tooth_edits", "local_cut_strokes"}:
+                continue
+            if key in choices:
+                field = QComboBox()
+                field.addItems(choices[key])
+                field.setCurrentText(value)
+            elif isinstance(value, bool):
+                field = QCheckBox()
+                field.setChecked(value)
+            else:
+                field = QLineEdit("" if value is None else str(value))
+                if key in optional:
+                    field.setPlaceholderText("Default")
+            form.addRow(key.replace("_", " ").capitalize(), field)
+            fields[key] = field
+
+        copy_settings = QPushButton("Use current model settings / העתק הגדרות מהמסך הראשי")
+        def copy_from_workspace():
+            current = asdict(self._settings(batch=True))
+            for key, field in fields.items():
+                value = current[key]
+                if isinstance(field, QComboBox):
+                    field.setCurrentText(value)
+                elif isinstance(field, QCheckBox):
+                    field.setChecked(value)
+                else:
+                    field.setText("" if value is None else str(value))
+        copy_settings.clicked.connect(copy_from_workspace)
+        layout.addWidget(copy_settings)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        layout.addWidget(buttons)
+        buttons.rejected.connect(dialog.reject)
+        def save():
+            try:
+                if not source.text().strip() or not export.text().strip():
+                    raise ValueError("Choose both the watch folder and the export folder.")
+                values = asdict(settings)
+                for key, field in fields.items():
+                    if isinstance(field, QComboBox):
+                        values[key] = field.currentText()
+                    elif isinstance(field, QCheckBox):
+                        values[key] = field.isChecked()
+                    else:
+                        value = field.text().strip()
+                        if key in optional and not value:
+                            values[key] = None
+                        else:
+                            parser = float if key in optional else type(values[key])
+                            try:
+                                values[key] = parser(value)
+                            except ValueError:
+                                raise ValueError(f"Invalid value for {key.replace('_', ' ')}.") from None
+                updated = ModelSettings(**values)
+                updated.validate()
+                self.watch_queue.configure(source.text().strip(), updated, export.text().strip())
+                start_background()
+            except Exception as error:
+                QMessageBox.warning(dialog, "Folder watch", str(error))
+                return
+            self.watch_paused = False
+            dialog.accept()
+            self.statusBar().showMessage(f"Watching {source.text()} · Export folder: {export.text()}")
+        buttons.accepted.connect(save)
+        dialog.exec()
 
     def _disable_watch(self):
         try:
@@ -3087,7 +3673,7 @@ class MainWindow(QMainWindow):
 
     def _show_watch_status(self):
         try:
-            config = self.watch_queue.configuration()
+            config = self.watch_queue.configuration(with_destination=True)
             folder = str(config[0]) if config else "No folder configured"
         except Exception as error:
             QMessageBox.warning(self, "Folder watch", str(error))
@@ -3096,7 +3682,8 @@ class MainWindow(QMainWindow):
             startup = "Enabled" if startup_registered() else "Disabled"
         except OSError:
             startup = "Unable to read the Windows startup setting"
-        QMessageBox.information(self, "Folder watch", f"{folder}\n\nWindows sign-in startup: {startup}")
+        destination = str(config[2]) if config else "—"
+        QMessageBox.information(self, "Folder watch", f"Watch folder\n{folder}\n\nExport folder\n{destination}\n\nWindows sign-in startup: {startup}")
 
     def _resume_watch(self):
         try:
@@ -3112,16 +3699,15 @@ class MainWindow(QMainWindow):
             return
         jobs = {}
         try:
-            config = self.watch_queue.configuration()
+            config = self.watch_queue.configuration(with_destination=True)
             if config is None:
                 return
-            root, values = config
+            root, values, destination = config
             settings = ModelSettings(**{
                 "batch_review_exceptions_only": self.batch_review_exceptions_only.isChecked(),
                 **values,
             })
             settings.validate()
-            destination = self.catalog.root / "watch-runs"
             destination.mkdir(parents=True, exist_ok=True)
             jobs = self.watch_queue.take(root)
             if jobs:
@@ -3450,11 +4036,25 @@ class MainWindow(QMainWindow):
         inspect = box.addButton("Browse models and failures…", QMessageBox.ButtonRole.ActionRole) if browsable else None
         share = box.addButton("Save anonymous report…", QMessageBox.ButtonRole.ActionRole) if items else None
         open_folder = box.addButton("Open report folder", QMessageBox.ButtonRole.ActionRole)
+        change_export = box.addButton("Change export folder…", QMessageBox.ButtonRole.ActionRole)
         unarchived = [item for item in prepared if not item.review and item.catalog_id is None]
         archive = box.addButton("Archive ready models", QMessageBox.ButtonRole.ActionRole) if unarchived else None
         box.addButton(QMessageBox.StandardButton.Close)
         box.exec()
         chosen = box.clickedButton()
+        if chosen is change_export:
+            folder = QFileDialog.getExistingDirectory(self, "Export folder for this Batch",
+                                                      str(run.export_directory or run.folder.parent))
+            if folder:
+                try:
+                    run.set_export_directory(folder)
+                except (OSError, ValueError) as error:
+                    QMessageBox.warning(self, "Batch export", str(error))
+                else:
+                    self.statusBar().showMessage(f"Batch export folder: {folder}")
+            if self.batch_result is run:
+                QTimer.singleShot(0, self.show_batch_results)
+            return
         if chosen is open_folder:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(run.folder)))
             return
@@ -3547,15 +4147,19 @@ class MainWindow(QMainWindow):
 
     def _batch_model_position(self):
         if self.active_batch_review is None:
-            return [], -1
+            return self.batch_result.browsable_items if self.batch_result else [], -1
         run, current = self.active_batch_review
+        if self.batch_result is not None and self.batch_result.folder != run.folder:
+            return self.batch_result.browsable_items, -1
         items = run.browsable_items
         return items, next((index for index, item in enumerate(items) if item is current), -1)
 
     def _has_unsaved_batch_edit(self) -> bool:
         if self._rebuilding_current():
             return False
-        return self.failed_source_dirty or (self.result is not None and self.result.final_mesh is not self.staged_review_mesh)
+        return bool(self.pending_margin_edits or self.pending_tooth_edits or self.pending_cut_strokes
+                    or self.failed_source_dirty
+                    or (self.result is not None and self.result.final_mesh is not self.staged_review_mesh))
 
     def _rebuilding_current(self):
         return (self.retry_batch_entry is not None and self.active_batch_review is not None
@@ -3564,7 +4168,7 @@ class MainWindow(QMainWindow):
     def _batch_navigation_target(self, items, position, step):
         target = position + step
         if position < 0:
-            return None
+            target = 0 if step > 0 else len(items) - 1
         while 0 <= target < len(items):
             item = items[target]
             if (not self.retry_batch_entry or item is not self.retry_batch_entry[1]) and (
@@ -3582,15 +4186,19 @@ class MainWindow(QMainWindow):
 
     def _open_next_exception(self):
         items, position = self._batch_model_position()
-        for item in items[position + 1:] + items[:position]:
+        candidates = items if position < 0 else items[position + 1:] + items[:position]
+        for item in candidates:
             if (item.error or item.review) and not (self.retry_batch_entry and item is self.retry_batch_entry[1]):
-                self._open_batch_model(self.active_batch_review[0], item)
+                self._open_batch_model(self.active_batch_review[0] if position >= 0 else self.batch_result, item)
                 return
         self.statusBar().showMessage("אין כרגע חריגים נוספים לטיפול. כבה את מסנן החריגים לדפדוף בכולם.")
 
     def _update_batch_navigation(self) -> None:
         items, position = self._batch_model_position()
-        self.batch_navigation.setVisible(position >= 0)
+        self.batch_navigation.setVisible(bool(items))
+        if position < 0:
+            self.batch_position.setText(f"0 / {len(items)}")
+            self.batch_position.setStyleSheet("")
         if position >= 0:
             status = "Unsaved edits" if self._has_unsaved_batch_edit() else self._batch_item_status(items[position])
             counter = f"{position + 1} / {len(items)}"
@@ -3614,7 +4222,7 @@ class MainWindow(QMainWindow):
         items, position = self._batch_model_position()
         target = self._batch_navigation_target(items, position, step)
         if not self.busy and target is not None:
-            self._open_batch_model(self.active_batch_review[0], target)
+            self._open_batch_model(self.active_batch_review[0] if position >= 0 else self.batch_result, target)
 
     def _open_batch_model(self, run: BatchRun, item: BatchItem) -> None:
         if self.busy:
@@ -3629,15 +4237,48 @@ class MainWindow(QMainWindow):
                     self.stage_combo.setCurrentText("Printable model")
                 return
             if self._has_unsaved_batch_edit():
-                answer = QMessageBox.question(
-                    self, "Unsaved model edits",
-                    "Discard the edits and open the selected model? Choose No to stay and rebuild or approve the edits first.",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No,
-                )
-                if answer != QMessageBox.StandardButton.Yes:
+                dialog = QMessageBox(self)
+                dialog.setWindowTitle("Unsaved Batch edits")
+                dialog.setText("יש עריכות למודל הנוכחי. בחר איך להמשיך.")
+                save = dialog.addButton("שמור טיוטה ועבור", QMessageBox.ButtonRole.AcceptRole)
+                discard = dialog.addButton("עבור בלי לשמור", QMessageBox.ButtonRole.DestructiveRole)
+                stay = dialog.addButton("הישאר במודל", QMessageBox.ButtonRole.RejectRole)
+                dialog.setDefaultButton(stay)
+                dialog.exec()
+                selected = dialog.clickedButton()
+                if selected is save:
+                    if not self._save_active_batch_edit():
+                        return
+                elif selected is not discard:
                     return
         self.load_scan(item.source, batch_review=(run, item))
+
+    def _save_active_batch_edit(self):
+        if self.active_batch_review is None or self.busy:
+            return False
+        if self.pending_margin_edits or self.pending_tooth_edits or self.pending_cut_strokes:
+            QMessageBox.information(self, "Batch draft", "לחץ החל תיקונים מקומיים לפני שמירת השינויים האלה במודל.")
+            return False
+        run, item = self.active_batch_review
+        if self.failed_source_dirty and self.original_scan_mesh is not None:
+            self.retry_drafts[run.folder, item.source] = (hash(self.original_scan_mesh), self.active_face_mask.copy())
+            self.failed_source_dirty = False
+            self.statusBar().showMessage("עריכת הסריקה נשמרה למשך ההפעלה הזו.")
+        elif self.result is not None and self.result.final_mesh is not None:
+            mesh = self.result.final_mesh
+            try:
+                stage_engraving_draft(run, item, mesh, self.engraving_sources.get(id(mesh)),
+                                      notes=self.result.warnings, reuse_base=True, allow_open=True)
+            except (OSError, ValueError, RuntimeError) as error:
+                QMessageBox.warning(self, "Batch draft", str(error))
+                return False
+            self.staged_review_mesh = mesh
+            self.result.review_required = True
+            self.statusBar().showMessage("טיוטת המודל נשמרה ב־Batch.")
+        else:
+            return False
+        self._set_busy(False)
+        return True
 
     @Slot(object, object, object)
     def _on_load_complete(
@@ -3663,9 +4304,12 @@ class MainWindow(QMainWindow):
             self._restore_rebuild_draft()
             self.progress_text.setText("Original scan ready")
             if rebuild:
-                self.create_model()
+                self.create_model(batch_cut=rebuild == "batch_cut")
             return
         self._leave_printable_tools()
+        self.pending_margin_edits.clear()
+        self.pending_tooth_edits.clear()
+        self.pending_cut_strokes.clear()
         self.failed_cut_mesh = None
         self.failed_source_dirty = False
         item = batch_review[1] if batch_review is not None else None
@@ -3803,13 +4447,13 @@ class MainWindow(QMainWindow):
         else:
             self.current_preview_mesh = None
             self.current_stage_name = ""
+            self.color_model.setEnabled(False)
             self.plotter.clear()
         self.file_label.setText(self.source_path.name)
         self._set_busy(False)
         self.progress_text.setText("Batch build failed")
         location = f"\n\nMagenta marker: {item.failure_location_reason}" if item.failure_location_reason else ""
         self.report_label.setText(item.error + location + (f"\n\nPreview unavailable: {preview_error}" if preview_error else ""))
-        self._open_model_check()
         self.statusBar().showMessage("Batch build failed · see Model Check for the reason")
 
     @Slot()
@@ -3863,7 +4507,7 @@ class MainWindow(QMainWindow):
         )
 
     @Slot()
-    def create_model(self, *, margin_edit=None) -> None:
+    def create_model(self, *, margin_edits=(), tooth_edits=(), cut_strokes=(), batch_cut=False) -> None:
         if self.busy or self.worker_thread is not None:
             return
         if self.source_mesh is None:
@@ -3889,9 +4533,10 @@ class MainWindow(QMainWindow):
         self.retry_batch_entry = self.active_batch_review if self.active_batch_review and self.active_batch_review[1].error else None
         self.latest_failure_geometry = None
         self.retry_steps = []
-        if self.retry_batch_entry is None:
+        cut_edit = bool(margin_edits or tooth_edits or cut_strokes or batch_cut)
+        if self.retry_batch_entry is None and not cut_edit:
             self.active_batch_review = None
-        else:
+        elif self.retry_batch_entry is not None:
             run, item = self.retry_batch_entry
             key = run.folder, item.source
             if self.failed_source_dirty:
@@ -3904,10 +4549,17 @@ class MainWindow(QMainWindow):
             if index >= 0:
                 self.stage_combo.removeItem(index)
         settings = self._settings()
+        if batch_cut:
+            stored = self.active_batch_review[0].settings
+            if stored:
+                settings = ModelSettings(**stored)
+            settings = replace(settings, source_is_oriented=False)
         saved_recognition = None
-        if margin_edit is not None:
+        if margin_edits or tooth_edits or cut_strokes:
             previous = self.result.margin_edit_settings
-            settings = replace(previous, local_margin_edits=(*previous.local_margin_edits, margin_edit))
+            settings = replace(previous, local_margin_edits=(*previous.local_margin_edits, *margin_edits),
+                               local_tooth_edits=(*previous.local_tooth_edits, *tooth_edits),
+                               local_cut_strokes=(*previous.local_cut_strokes, *cut_strokes))
             saved_recognition = self.result.margin_edit_recognition
         reuse_recognition = None
         if saved_recognition is None and self.reuse_tooth_recognition.isEnabled() and self.reuse_tooth_recognition.isChecked():
@@ -3921,16 +4573,21 @@ class MainWindow(QMainWindow):
         if settings.engrave_name:
             settings = replace(settings, engraving_text=self._engraving_text())
         self.worker_thread = QThread(self)
-        self._show_recognition_counts([])
+        if saved_recognition is None:
+            self._show_recognition_counts([])
         self._set_busy(self.retry_batch_entry is None)
         self.worker = BuildWorker(
-            self.source_mesh, settings, show_previews=self.show_process_preview.isChecked(),
+            self.source_mesh, settings, show_previews=self.show_process_preview.isChecked() or cut_edit,
             rebuild_folder=self.retry_batch_entry[0].folder if self.retry_batch_entry else None,
             source_name=self.source_path.stem if self.source_path is not None else "",
             reuse_recognition=reuse_recognition,
         )
         self.worker.moveToThread(self.worker_thread)
         self.worker.saved_recognition = saved_recognition
+        if saved_recognition is not None:
+            self.worker.previous_cut = self.result
+        if self.result is not None and self.result.final_mesh is not None:
+            self.worker.attached_crowns = tuple(self.result.final_mesh.metadata.get("attached_crowns", ()))
         self.worker_thread.started.connect(self.worker.run)
         if self.retry_batch_entry is None:
             self.worker.progress.connect(self._on_progress)
@@ -3954,6 +4611,8 @@ class MainWindow(QMainWindow):
         self.worker_thread.start()
 
     def _set_busy(self, busy: bool) -> None:
+        if busy and self._tooth_editor is not None:
+            self._tooth_editor.reject()
         self.busy = busy
         self._update_batch_actions()
         self._update_batch_navigation()
@@ -4026,6 +4685,12 @@ class MainWindow(QMainWindow):
     @Slot(object)
     def _on_complete(self, result: PipelineResult, *, archive=True) -> None:
         self._leave_printable_tools()
+        self.pending_margin_edits.clear()
+        self.pending_tooth_edits.clear()
+        self.pending_cut_strokes.clear()
+        if self.active_batch_review is not None and self.staged_review_mesh is not result.final_mesh:
+            result.review_required = True
+            result.auto_approved = False
         self.result = result
         self._reset_engraving_placement()
         self.engraving_sources.clear()
@@ -4155,6 +4820,7 @@ class MainWindow(QMainWindow):
                 run, item = self.active_batch_review
                 clean = item.engraving_base
                 previous_auto_approved = item.auto_approved
+                previous_open_draft = item.open_edit_draft
                 previous_review, previous_artifact, previous_export, previous_approval, previous_geometry, previous_notes = (
                     item.review, item.artifact, item.exported, item.approved, item.engraving_geometry, item.notes,
                 )
@@ -4176,14 +4842,16 @@ class MainWindow(QMainWindow):
                         item.approved = True
                         item.auto_approved = False
                         item.engraving_base = None
+                        item.open_edit_draft = False
                         run.save_report()
-                except OSError as exc:
+                except (OSError, ValueError, RuntimeError) as exc:
                     with run.lock:
                         (item.review, item.artifact, item.exported, item.approved, item.engraving_geometry, item.notes) = (
                             previous_review, previous_artifact, previous_export, previous_approval, previous_geometry, previous_notes,
                         )
                         item.engraving_base = clean
                         item.auto_approved = previous_auto_approved
+                        item.open_edit_draft = previous_open_draft
                     if saved is not None:
                         saved.unlink(missing_ok=True)
                     QMessageBox.warning(self, "Batch review", str(exc))
@@ -4236,7 +4904,6 @@ class MainWindow(QMainWindow):
             self.stage_combo.setCurrentText("Loaded scan")
             self.progress_text.setText("Rebuild failed")
             self.report_label.setText(error)
-            self._open_model_check()
             self._update_edit_controls()
         self._update_batch_navigation()
         self.statusBar().showMessage(f"Rebuild failed · {Path(item.source).name} · See Batch results", 10000)
@@ -4260,7 +4927,6 @@ class MainWindow(QMainWindow):
         if self.batch_thread is None and self.source_path is not None:
             details.insert(0, self.source_path.name)
         self.report_label.setText("\n\n".join(details))
-        self._open_model_check()
         QMessageBox.critical(self, "Model creation failed", error)
 
     @Slot(str)
@@ -4326,6 +4992,7 @@ class MainWindow(QMainWindow):
 
     def _reset_engraving_placement(self):
         self.manual_engraving_placement = None
+        self._engraving_locator_cache = None
         self.pick_engraving_position.setChecked(False)
         self.reset_engraving_position.hide()
         for setting in (self.engraving_gap, self.engraving_side, self.engraving_auto_molar):
@@ -4334,20 +5001,43 @@ class MainWindow(QMainWindow):
         if self.live_engraving.isChecked():
             self._schedule_engraving_preview()
 
-    def _pick_manual_engraving_at(self, position):
+    def _start_engraving_drag(self, enabled):
+        self._dragging_engraving = False
+        if enabled:
+            self._set_edit_tool(None)
+            self.pick_engraving_position.setChecked(False)
+            self.live_engraving.setChecked(True)
+            self.statusBar().showMessage("גרור את הכיתוב על הדופן בלחיצה שמאלית. לסיום לחץ Apply engraving.")
+
+    def _engraving_drag_event(self, event):
+        kind = event.type()
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging_engraving = self._pick_manual_engraving_at(event.position(), dragging=True)
+            return True
+        if self._dragging_engraving and kind == QEvent.Type.MouseMove:
+            self._pick_manual_engraving_at(event.position(), dragging=True)
+            return True
+        if self._dragging_engraving and kind == QEvent.Type.MouseButtonRelease:
+            self._dragging_engraving = False
+            return True
+        return False
+
+    def _pick_manual_engraving_at(self, position, *, dragging=False):
         picker = vtkCellPicker()
         picker.SetTolerance(0.003)
         x, y = self._event_to_display(position)
         picker.Pick(x, y, 0.0, self.plotter.renderer)
         if picker.GetActor() is not self.mesh_actor or picker.GetCellId() < 0:
-            return
+            return False
         point = np.asarray(picker.GetPickPosition())
         normal = np.asarray(picker.GetPickNormal())
         if np.linalg.norm(normal) < 1e-8:
-            return
+            return False
         if normal @ np.asarray(self.plotter.camera.direction) > 0:
             normal = -normal
         up = np.array([0., 0., 1.])
+        if abs(up @ normal) > 0.9 and dragging:
+            return False
         if abs(up @ normal) > 0.9:
             up = np.asarray(self.plotter.camera.up)
         self.manual_engraving_placement = (point, normal, up)
@@ -4358,6 +5048,192 @@ class MainWindow(QMainWindow):
         self._engraving_position_mode_changed()
         self.live_engraving.setChecked(True)
         self._schedule_engraving_preview()
+        return True
+
+    def _start_tooth_insert(self):
+        target = self._printable_target()
+        if target is None or self.busy:
+            return
+        if self._tooth_editor is not None:
+            self._tooth_editor.raise_()
+            return
+        self._tooth_pick = None
+        self.plotter.remove_actor("tooth_anchors")
+        library = Path(__file__).resolve().parents[1] / "Tooth Library STL"
+        if not library.is_dir():
+            folder = QFileDialog.getExistingDirectory(self, "Choose Tooth Library STL folder")
+            if not folder:
+                return
+            library = Path(folder)
+        paths = sorted(library.glob("*/*.stl"))
+        if not paths:
+            QMessageBox.warning(self, "Tooth library", "No STL crowns were found in the library subfolders.")
+            return
+        names = [f"{path.parent.name} / {path.stem}" for path in paths]
+        choice, accepted = QInputDialog.getItem(self, "Tooth library", "Choose crown", names, 0, False)
+        if not accepted:
+            return
+        from .tooth_library import load_crown
+
+        try:
+            crown = load_crown(paths[names.index(choice)])
+        except (OSError, ValueError, RuntimeError) as error:
+            QMessageBox.warning(self, "Tooth library", str(error))
+            return
+        self._set_edit_tool(None)
+        self.drag_engraving.setChecked(False)
+        self.pick_engraving_position.setChecked(False)
+        self._tooth_pick = target, crown, []
+        self.statusBar().showMessage("Shift+שמאל לסימון השן הסמוכה הראשונה בצד הרווח. Shift+ימין מבטל.")
+
+    def _remove_added_tooth(self):
+        from .tooth_library import stored_crown
+
+        mesh = self._printable_target()
+        if mesh is None:
+            return
+        indices = [i for i, patch in enumerate(mesh.metadata.get("crown_overlaps", ())) if patch]
+        if not indices:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Remove added tooth")
+        form = QFormLayout(dialog)
+        form.addRow(QLabel("בחר שן. הפעולה משחזרת את המשטח המקומי כפי שהיה לפני ההוספה."))
+        choices = QComboBox()
+        for index in indices:
+            choices.addItem(f"Added tooth {index + 1}", index)
+        form.addRow(choices)
+
+        def preview():
+            crown = stored_crown(mesh.metadata["attached_crowns"][choices.currentData()])
+            self.plotter.add_mesh(_to_polydata(crown), name="remove_crown_preview", color="#ff795e",
+                                  opacity=0.7, pickable=False, reset_camera=False)
+
+        choices.currentIndexChanged.connect(preview)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        preview()
+        try:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        finally:
+            self.plotter.remove_actor("remove_crown_preview")
+        if accepted:
+            self._start_printable_edit((choices.currentData(), self.engraving_sources.get(id(mesh))),
+                                       smooth=False, operation="remove_tooth")
+
+    def _pick_tooth_anchor(self, position):
+        target, crown, anchors = self._tooth_pick
+        if target is not self._printable_target():
+            self._tooth_pick = None
+            self.plotter.remove_actor("tooth_anchors")
+            return
+        point = self._pick_display_point(self._event_to_display(position))
+        if point is None:
+            return
+        anchors.append(point)
+        self.plotter.add_points(np.asarray(anchors), color="#32d6e5", point_size=12,
+                                pickable=False, reset_camera=False, name="tooth_anchors")
+        if len(anchors) == 1:
+            self.statusBar().showMessage("Shift+שמאל לסימון השן הסמוכה השנייה בצד הרווח.")
+        elif len(anchors) == 2:
+            self.statusBar().showMessage("Shift+שמאל לסימון הנקודה על החניכיים שבה יישב בסיס השן.")
+        else:
+            self._tooth_pick = None
+            self._adjust_library_tooth(target, crown, anchors)
+
+    def _adjust_library_tooth(self, target, crown, anchors):
+        from .tooth_library import position_crown
+        from .crown_gizmo import CrownGizmo
+
+        width = np.linalg.norm((anchors[1] - anchors[0])[:2])
+        if width < 0.5:
+            self.plotter.remove_actor("tooth_anchors")
+            QMessageBox.warning(self, "Tooth placement", "Choose two distinct points across the gap.")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Tooth placement / מיקום שן")
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._tooth_editor = dialog
+        form = QFormLayout(dialog)
+        mode = QComboBox()
+        mode.addItems(["All", "Move", "Rotate", "Scale", "Hidden"])
+        form.addRow("Gizmo", mode)
+        instructions = QLabel("חצים להזזה, טבעות לסיבוב, קוביות לשינוי גודל בציר וכדור לבן לגודל אחיד.")
+        instructions.setWordWrap(True)
+        form.addRow(instructions)
+        controls = []
+        for label, value, minimum, maximum, step in (
+            ("Scale (%)", np.clip(100 * width / crown.extents[0], 30, 180), 10, 250, 2),
+            ("Scale X (%)", 100, 10, 250, 2), ("Scale Y (%)", 100, 10, 250, 2),
+            ("Scale Z (%)", 100, 10, 250, 2),
+            ("Tilt X (°)", 0, -180, 180, 5), ("Tilt Y (°)", 0, -180, 180, 5),
+            ("Rotation Z (°)", 0, -180, 180, 5),
+            ("Along gap (mm)", 0, -20, 20, 0.2), ("Across arch (mm)", 0, -20, 20, 0.2),
+            ("Height (mm)", -0.8, -20, 20, 0.2),
+        ):
+            control = QDoubleSpinBox()
+            control.setRange(minimum, maximum)
+            control.setSingleStep(step)
+            control.setValue(float(value))
+            form.addRow(label, control)
+            controls.append(control)
+
+        flip = QPushButton("Flip 180°")
+        mirror = QPushButton("Mirror")
+        for button in (flip, mirror):
+            button.setCheckable(True)
+        form.addRow(flip, mirror)
+        placed = actor = None
+
+        def refresh_gizmo():
+            self._crown_gizmo.mode = mode.currentText()
+            self._crown_gizmo.draw()
+            self.plotter.render()
+
+        def update():
+            nonlocal placed, actor
+            values = [control.value() for control in controls]
+            scale = values[0] * np.asarray(values[1:4]) / 10_000
+            placed = position_crown(crown, anchors, scale, values[4:7], values[7:],
+                                    flip=flip.isChecked(), mirror=mirror.isChecked())
+            surface = _to_polydata(placed)
+            if actor is None:
+                actor = self.plotter.add_mesh(surface, color="#78d9df", opacity=0.78,
+                                              name="tooth_insert_preview", pickable=False, reset_camera=False)
+            else:
+                actor.mapper.dataset = surface
+            if self._crown_gizmo is None:
+                self._crown_gizmo = CrownGizmo(self.plotter, actor)
+            refresh_gizmo()
+
+        for control in controls:
+            control.valueChanged.connect(update)
+        flip.toggled.connect(update)
+        mirror.toggled.connect(update)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Attach tooth")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        update()
+        mode.currentTextChanged.connect(refresh_gizmo)
+
+        def finish(code):
+            final = placed.copy()
+            final.apply_transform(actor.user_matrix)
+            self._crown_gizmo.close()
+            self._crown_gizmo = None
+            self._tooth_editor = None
+            self.plotter.remove_actor("tooth_insert_preview", render=False)
+            self.plotter.remove_actor("tooth_anchors")
+            if code == QDialog.DialogCode.Accepted and not self.busy and self._printable_target() is target:
+                self._start_printable_edit((final, self.engraving_sources.get(id(target))),
+                                           smooth=False, operation="add_tooth")
+
+        dialog.finished.connect(finish)
+        dialog.show()
 
     def _engraving_position_mode_changed(self):
         mesh = self._printable_target()
@@ -4408,7 +5284,18 @@ class MainWindow(QMainWindow):
             self.engraving_preview_status.setText(str(error))
             self.engraving_preview_status.show()
             return
-        self._start_printable_edit(None, smooth=False, engraving=(base, {**options, "depth": self.engraving_depth.value()}))
+        if self.live_engraving.isChecked() and self.manual_engraving_placement is None:
+            options["depth"] = self.engraving_depth.value()
+            cache = self._engraving_plan_cache
+            if cache is None or cache[0] is not base or cache[1] != self._engraving_plan_key(options):
+                self._schedule_engraving_preview()
+                self.engraving_preview_status.setText("מכין תצוגה בגודל שנבחר. כשהשם יופיע, לחץ החל חריטה.")
+                self.engraving_preview_status.show()
+                return
+            options["prepared_plan"] = cache[2]
+        self._start_printable_edit(None, smooth=False, engraving=(base, {
+            **options, "depth": self.engraving_depth.value(), "freehand": self.manual_engraving_placement is not None,
+        }))
 
     @Slot()
     def _remove_engraving(self):
@@ -4429,14 +5316,33 @@ class MainWindow(QMainWindow):
         self.engraving_preview_status.show()
         self._archive_standalone_result()
 
+    def _engraving_height_changed(self, *_args):
+        # A size entered by the editor takes precedence over automatic shrinking.
+        self.engraving_autofit.setChecked(False)
+        self._schedule_engraving_preview()
+
     def _schedule_engraving_preview(self, *_args):
         if self.live_engraving.isChecked():
-            self.engraving_preview_timer.start()
+            if self._dragging_engraving:
+                if not self.engraving_preview_timer.isActive():
+                    self.engraving_preview_timer.start(45)
+            else:
+                self.engraving_preview_timer.start(150)
         else:
             self.engraving_preview_timer.stop()
             if self.plotter.remove_actor("engraving_preview", render=False):
                 self.plotter.render()
             self.engraving_preview_status.hide()
+
+    @staticmethod
+    def _engraving_plan_key(options):
+        return tuple((k, np.asarray(v).tobytes() if k == "rear_rotation" and v is not None else v)
+                     for k, v in options.items())
+
+    @staticmethod
+    def _prepare_engraving_preview(mesh, options):
+        plan = automatic_engraving_plan(mesh, **options, hollow=mesh.metadata.get("model_type") == "Hollow")
+        return plan, engraving_contact_patch(mesh, plan)
 
     def _refresh_engraving_preview(self):
         if self.busy:
@@ -4447,19 +5353,63 @@ class MainWindow(QMainWindow):
         if mesh is not None:
             try:
                 base = self.engraving_sources.get(id(mesh), mesh)
-                lettering, height = preview_engraving(
-                    base, **self._engraving_options(base), depth=self.engraving_depth.value(),
-                )
+                options = self._engraving_options(base)
+                height = options["text_height"]
+                options["depth"] = self.engraving_depth.value()
+                if self.manual_engraving_placement is not None:
+                    from .printable_edit import patch_locator
+
+                    cached = self._engraving_locator_cache
+                    if cached is None or cached[0] is not base:
+                        cached = self._engraving_locator_cache = (base, patch_locator(base))
+                    lettering, contact = freehand_preview(
+                        cached[1], options["text"], options["font"], height, options["depth"],
+                        self.manual_engraving_placement,
+                    )
+                    poly = pv.PolyData(lettering.vertices, pv.CellArray.from_regular_cells(lettering.faces))
+                    colors = np.where(contact[:, None], [65, 205, 230], [255, 148, 42]).astype(np.uint8)
+                    self.plotter.add_mesh(poly, scalars=colors, rgb=True, preference="point", name="engraving_preview",
+                                          lighting=False, pickable=False, reset_camera=False, render=False)
+                    self.engraving_preview_status.setText(
+                        f"חריטה ידנית · {height:.2f} מ״מ · תכלת: מגע משוער עם המודל · כתום: מחוץ למשטח."
+                    )
+                    columns = np.asarray(base.metadata.get("engraving_tooth_columns", []))
+                    if len(columns) and hits_tooth_columns(lettering, columns):
+                        self.engraving_preview_status.setText("הכיתוב קרוב לשן מזוהה. בחר נקודה מעט נמוכה יותר לכיוון הבסיס.")
+                    self.engraving_preview_status.show()
+                    self.plotter.render()
+                    return
+                options["text_height"] = height
+                key = self._engraving_plan_key(options)
+                cached = self._engraving_plan_cache
+                if cached is None or cached[0] is not base or cached[1] != key:
+                    work = self._engraving_preview_work
+                    if work is not None and not work[2].done():
+                        self.engraving_preview_timer.start(100)
+                        return
+                    self._engraving_preview_work = None
+                    if work is None or work[0] is not base or work[1] != key:
+                        future = self._engraving_preview_pool.submit(self._prepare_engraving_preview, base, options)
+                        self._engraving_preview_work = base, key, future
+                        self.engraving_preview_status.setText("מחשב את שטח החריטה על הדופן…")
+                        self.engraving_preview_status.show()
+                        self.plotter.render()
+                        self.engraving_preview_timer.start(100)
+                        return
+                    plan, lettering = work[2].result()
+                    self._engraving_plan_cache = base, key, plan, lettering
+                else:
+                    _, _, plan, lettering = cached
+                height = plan[1]
             except (ImportError, ValueError, RuntimeError) as error:
                 caption = str(error)
             else:
                 self.plotter.add_mesh(
-                    _to_polydata(lettering), name="engraving_preview",
-                    color="#7ed7f0" if self.gray_theme_action.isChecked() else "#285781",
+                    pv.PolyData(lettering.vertices + lettering.vertex_normals * 0.045, pv.CellArray.from_regular_cells(lettering.faces)), name="engraving_preview",
+                    color="#d758ff" if self.gray_theme_action.isChecked() else "#8022ad",
                     lighting=False, pickable=False, reset_camera=False, render=False,
                 )
-                placement = "מיקום ידני · לחץ שוב על Pick engraving spot כדי להזיז. " if self.manual_engraving_placement is not None else ""
-                caption = f"{placement}גובה הכיתוב בתצוגה {height:.2f} מ״מ. לחץ Apply engraving להחלה על המודל."
+                caption = f"סגול: שטח החריטה על הדופן · גובה בפועל {height:.2f} מ״מ."
         self.engraving_preview_status.setText(caption)
         self.engraving_preview_status.show()
         self.plotter.render()
@@ -4535,7 +5485,73 @@ class MainWindow(QMainWindow):
         )
         self.plotter.render()
 
+    @staticmethod
+    def _recognize_model_color(mesh, settings):
+        from .tooth_based import saved_prediction
+        from .model_color import pack_crowns
+
+        _, scores = saved_prediction(mesh, settings.tooth_gpu, lambda *_: None,
+                                     face_limit=settings.tooth_face_limit)
+        return pack_crowns(mesh.vertices[scores >= 0.5])
+
+    def _toggle_model_color(self, checked):
+        mesh = self.current_preview_mesh
+        if mesh is None or self.mesh_actor is None:
+            return
+        if checked and not self._has_model_color(mesh):
+            self.color_model.setEnabled(False)
+            self.statusBar().showMessage("מזהה שיניים לצביעה…")
+            self._color_job = (mesh, self._engraving_preview_pool.submit(
+                self._recognize_model_color, mesh, self._settings()))
+            self._color_timer.start()
+            return
+        self._apply_model_color()
+        self.plotter.render()
+
+    @staticmethod
+    def _has_model_color(mesh):
+        return bool(mesh.metadata.get("color_crown_cells") or len(mesh.metadata.get("engraving_tooth_columns", ())))
+
+    def _finish_model_color(self):
+        mesh, job = self._color_job
+        if not job.done():
+            return
+        self._color_timer.stop()
+        self._color_job = None
+        try:
+            mesh.metadata["color_crown_cells"] = job.result()
+        except Exception as error:
+            if mesh is self.current_preview_mesh:
+                self.color_model.setChecked(False)
+                self.statusBar().showMessage(f"זיהוי השיניים לצביעה נכשל: {error}")
+        else:
+            if mesh is self.current_preview_mesh:
+                self._apply_model_color()
+                self.plotter.render()
+                self.statusBar().showMessage("תצוגת צבע מוכנה", 3500)
+        self.color_model.setEnabled(self.current_preview_mesh is not None)
+
+    def _apply_model_color(self):
+        from .model_color import crown_mask, dental_rgb
+
+        mesh = self.current_preview_mesh
+        if mesh is None or self.mesh_actor is None:
+            return
+        mapper = self.mesh_actor.mapper
+        enabled = self.color_model.isChecked() and self._has_model_color(mesh)
+        if enabled:
+            surface = mapper.dataset
+            if "Dental RGB" not in surface.point_data:
+                pts = np.asarray(surface.points)
+                surface.point_data["Dental RGB"] = dental_rgb(pts, crown_mask(pts, mesh.metadata))
+            mapper.SetScalarModeToUsePointFieldData()
+            mapper.SelectColorArray("Dental RGB")
+            mapper.SetColorModeToDirectScalars()
+        mapper.SetScalarVisibility(bool(enabled))
+
     def _display_mesh(self, mesh: trimesh.Trimesh, name: str) -> None:
+        if self._tooth_editor is not None:
+            self._tooth_editor.reject()
         if name != self.current_stage_name and self.edit_tool is not None:
             self._set_edit_tool(None)
         if name != "Printable model" or self.current_preview_mesh is not mesh:
@@ -4567,6 +5583,12 @@ class MainWindow(QMainWindow):
             show_edges=False,
         )
         self.mesh_actor.GetProperty().SetInterpolationToPhong()
+        self.color_model.setEnabled(self._color_job is None)
+        if not self._has_model_color(mesh) and (self._color_job is None or self._color_job[0] is not mesh):
+            self.color_model.blockSignals(True)
+            self.color_model.setChecked(False)
+            self.color_model.blockSignals(False)
+        self._apply_model_color()
         if name == "Loaded scan" and self.edit_vertices is not None:
             self.mesh_actor.user_matrix = self._rotation_transform()
 
@@ -4586,12 +5608,15 @@ class MainWindow(QMainWindow):
         self.plotter.render()
 
     def _display_process_preview(self, name: str) -> None:
+        if self._tooth_editor is not None:
+            self._tooth_editor.reject()
         self._leave_printable_tools()
         surface, outline = self.process_preview_views[name]
         previous_view = self.current_stage_name in self.process_preview_views
         camera = self.plotter.camera_position if previous_view else None
         self.current_preview_mesh = None
         self.current_stage_name = name
+        self.color_model.setEnabled(False)
         self._update_edit_controls()
         self.plotter.clear()
         if self.live_engraving.isChecked():
@@ -4605,6 +5630,8 @@ class MainWindow(QMainWindow):
             self.plotter.add_mesh(outline, color="#f3b600", line_width=3, lighting=False,
                                   pickable=False, render=False)
         self._draw_process_caption()
+        if not self.busy:
+            self._draw_local_cut_edits()
         self.plotter.add_axes(line_width=2, color="#314b5c")
         self._redraw_reference_grid(surface.bounds)
         if camera is None:
@@ -4660,8 +5687,6 @@ class MainWindow(QMainWindow):
         if warnings:
             text += "\n\n" + "\n".join(warnings)
         self.report_label.setText(text)
-        if warnings or not report.watertight:
-            self._open_model_check()
 
     @Slot()
     def export_stl(self) -> None:
@@ -4672,6 +5697,9 @@ class MainWindow(QMainWindow):
             return
         stem = f"{self.source_path.stem}_printable.stl" if self.source_path else "printable_model.stl"
         start = str((self.source_path.parent / stem) if self.source_path else stem)
+        if self.active_batch_review:
+            run, _ = self.active_batch_review
+            start = str((run.export_directory or run.folder.parent) / stem)
         path, _ = QFileDialog.getSaveFileName(self, "Export printable model", start, "STL meshes (*.stl)")
         if not path:
             return
@@ -4685,7 +5713,12 @@ class MainWindow(QMainWindow):
 
 
 def main() -> None:
+    if sys.platform == "win32":
+        from ctypes import windll
+
+        windll.shell32.SetCurrentProcessExplicitAppUserModelID("OpenDentalTools.DentalModelBuilder")
     app = QApplication(sys.argv)
+    app.setWindowIcon(QIcon(str(Path(__file__).with_name("dental-model.ico"))))
     app.setApplicationName("Dental Model Builder")
     app.setOrganizationName("OpenDentalTools")
     app.setStyle("Fusion")

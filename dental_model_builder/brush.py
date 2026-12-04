@@ -4,6 +4,32 @@ import numpy as np
 import trimesh
 
 
+def visible_face_ids(vertices, faces, active, candidates, camera_position, direction, *, parallel):
+    """Keep triangles whose centers are the first surface along their view rays."""
+    import pyvista as pv
+    from vtkmodules.vtkCommonCore import reference
+    from vtkmodules.vtkCommonDataModel import vtkStaticCellLocator
+
+    face_ids = np.flatnonzero(active)
+    geometry = pv.PolyData(vertices, pv.CellArray.from_regular_cells(faces[face_ids]))
+    locator = vtkStaticCellLocator()
+    locator.SetDataSet(geometry)
+    locator.BuildLocator()
+    centers = vertices[faces[candidates]].mean(axis=1)
+    origins = (centers - direction * (np.max(np.linalg.norm(vertices - camera_position, axis=1)) + 1.)
+               if parallel else np.broadcast_to(camera_position, centers.shape))
+    t, sub, cell = reference(0.), reference(0), reference(0)
+    hit, param = [0.] * 3, [0.] * 3
+    selected = []
+    for face, start, center in zip(candidates, origins, centers, strict=True):
+        ray = center - start
+        end = center + ray * (1e-4 / max(np.linalg.norm(ray), 1e-9))
+        if locator.IntersectWithLine(start, end, 1e-7, t, hit, param, sub, cell):
+            if face_ids[int(cell)] == face:
+                selected.append(face)
+    return np.asarray(selected, dtype=np.int64)
+
+
 def triangle_neighbors(mesh):
     adj = mesh.face_adjacency
     links = np.vstack((adj, adj[:, ::-1]))

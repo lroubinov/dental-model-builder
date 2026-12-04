@@ -17,10 +17,11 @@ WORKSPACE = Path(__file__).resolve().parents[1]
 RUN_VALUE = "DentalModelBuilderFolderWatch"
 
 
-def _inventory(root, storage):
+def _inventory(root, storage, destination=None):
     for folder, subfolders, names in os.walk(root):
         subfolders[:] = [
-            name for name in subfolders if not name.startswith("DentalBatch_") and (Path(folder) / name).resolve() != storage
+            name for name in subfolders if not name.startswith("DentalBatch_")
+            and (Path(folder) / name).resolve() not in (storage, destination)
         ]
         for name in names:
             path = Path(folder) / name
@@ -42,6 +43,7 @@ class WatchQueue:
         db = sqlite3.connect(self.storage / "watch.sqlite3", timeout=15)
         db.row_factory = sqlite3.Row
         db.execute("CREATE TABLE IF NOT EXISTS configuration (id INTEGER PRIMARY KEY, root TEXT, settings TEXT)")
+        db.execute("CREATE TABLE IF NOT EXISTS watch_export (id INTEGER PRIMARY KEY, destination TEXT)")
         db.execute("""CREATE TABLE IF NOT EXISTS jobs (
             id INTEGER PRIMARY KEY, root TEXT NOT NULL, path TEXT NOT NULL,
             size INTEGER NOT NULL, mtime INTEGER NOT NULL, state TEXT NOT NULL, detail TEXT, arrival_date TEXT,
@@ -59,14 +61,27 @@ class WatchQueue:
                     db.execute("ALTER TABLE jobs ADD COLUMN arrival_date TEXT")
         return db
 
-    def configure(self, root, settings):
+    def configure(self, root, settings, destination=None):
         root = Path(root).resolve()
         if not root.is_dir() or root == self.storage or root.is_relative_to(self.storage):
             raise ValueError("Choose an existing folder outside the internal storage.")
-        existing = list(_inventory(root, self.storage))
+        destination = Path(destination or self.storage / "watch-runs").resolve()
+        if destination == root:
+            raise ValueError("Choose a separate export folder so exported STL files are not imported again.")
+        destination.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db, db:
-            previous = db.execute("SELECT root FROM configuration WHERE id=1").fetchone()
+            previous = db.execute("SELECT root,destination FROM configuration LEFT JOIN watch_export USING(id) WHERE id=1").fetchone()
+            baseline = None
             if not previous or previous["root"] != str(root):
+                baseline = root
+            elif previous["destination"]:
+                old_export = Path(previous["destination"])
+                if old_export.is_relative_to(root) and (
+                    not destination.is_relative_to(root) or not old_export.is_relative_to(destination)
+                ):
+                    baseline = old_export
+            if baseline is not None:
+                existing = list(_inventory(baseline, self.storage, destination))
                 db.executemany(
                     "INSERT OR IGNORE INTO jobs(root,path,size,mtime,state) VALUES(?,?,?,?,'baseline')",
                     [(str(root), *version) for version in existing],
@@ -76,20 +91,27 @@ class WatchQueue:
                     [(str(root), path, file_arrival_date(path)) for path, _, _ in existing],
                 )
             db.execute("INSERT OR REPLACE INTO configuration VALUES(1,?,?)", (str(root), json.dumps(asdict(settings))))
+            db.execute("INSERT OR REPLACE INTO watch_export VALUES(1,?)", (str(destination),))
 
-    def configuration(self):
+    def configuration(self, *, with_destination=False):
         if not (self.storage / "watch.sqlite3").exists():
             return None
         with closing(self._connect()) as db:
-            row = db.execute("SELECT root,settings FROM configuration WHERE id=1").fetchone()
-            return (Path(row["root"]), json.loads(row["settings"])) if row is not None else None
+            row = db.execute("SELECT root,settings,destination FROM configuration LEFT JOIN watch_export USING(id) WHERE id=1").fetchone()
+            if row is None:
+                return None
+            config = (Path(row["root"]), json.loads(row["settings"]))
+            if with_destination:
+                return (*config, Path(row["destination"] or self.storage / "watch-runs"))
+            return config
 
     def disable(self):
         with closing(self._connect()) as db, db:
             db.execute("DELETE FROM configuration")
 
     def detect(self, previous, root, observed=None):
-        current = set(_inventory(root, self.storage))
+        config = self.configuration(with_destination=True)
+        current = set(_inventory(root, self.storage, config[2] if config else None))
         stable = {version for version in current & previous if version[1]}
         paths = {version[0] for version in current}
         previous_paths = {version[0] for version in previous}
@@ -136,6 +158,16 @@ class WatchQueue:
                     dates[path] = row["arrival_date"]
         return dates
 
+    def recent_reports(self):
+        if not (self.storage / "watch.sqlite3").is_file():
+            return []
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """SELECT detail FROM jobs WHERE state IN ('done', 'failed') AND detail IS NOT NULL
+                   GROUP BY detail ORDER BY MAX(id) DESC LIMIT 30"""
+            ).fetchall()
+        return [Path(row["detail"]) / "batch_report.json" for row in rows]
+
     def pending(self, root, *, include_running=False):
         with closing(self._connect()) as db:
             row = db.execute(
@@ -149,6 +181,7 @@ class WatchQueue:
             db.execute("UPDATE jobs SET state='pending' WHERE state='paused' AND root=?", (str(root),))
 
     def take(self, root, limit=30):
+        config = self.configuration(with_destination=True)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
@@ -157,6 +190,9 @@ class WatchQueue:
             ).fetchall()
             jobs = {}
             for row in rows:
+                if config and config[2].is_relative_to(root) and Path(row["path"]).is_relative_to(config[2]):
+                    db.execute("UPDATE jobs SET state='baseline' WHERE id=?", (row["id"],))
+                    continue
                 try:
                     stat = Path(row["path"]).stat()
                     current = (stat.st_size, stat.st_mtime_ns) == (row["size"], row["mtime"])

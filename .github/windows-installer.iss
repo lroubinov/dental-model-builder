@@ -11,13 +11,15 @@ DisableProgramGroupPage=yes
 ArchitecturesAllowed=x64compatible
 OutputDir=..\dist
 OutputBaseFilename=DentalModelBuilder-Setup
-UninstallDisplayIcon={app}\runtime-{#AppVersion}\Scripts\dental-model.exe
+SetupIconFile=..\dental_model_builder\dental-model.ico
+UninstallDisplayIcon={app}\dental-model.ico
 
 [Files]
+Source: "..\dental_model_builder\dental-model.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\dental_model_builder-{#AppVersion}-py3-none-any.whl"; Flags: dontcopy
 
 [Icons]
-Name: "{userprograms}\Dental Model Builder"; Filename: "{app}\runtime-{#AppVersion}\Scripts\dental-model.exe"
+Name: "{userprograms}\Dental Model Builder"; Filename: "{app}\runtime-{#AppVersion}\Scripts\dental-model.exe"; IconFilename: "{app}\dental-model.ico"; AppUserModelID: OpenDentalTools.DentalModelBuilder
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\runtime-{#AppVersion}"

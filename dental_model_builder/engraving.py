@@ -14,8 +14,8 @@ def engraving_geometry(mesh):
     return {
         key: np.asarray(value).tolist()
         for key in ("engraving_wall", "engraving_cut_height", "engraving_rear_rotation",
-                    "engraving_molar_targets", "engraving_gingival_heights", "engraved_name",
-                    "engraved_height_mm", "engraving_has_backing")
+                    "engraving_molar_targets", "engraving_gingival_heights", "engraving_tooth_columns", "engraved_name",
+                    "engraved_height_mm", "engraving_has_backing", "color_crown_cells", "attached_crowns", "crown_overlaps")
         if (value := mesh.metadata.get(key)) is not None
     }
 
@@ -100,7 +100,7 @@ class BaseWall:
 
 
 def wall_sites(wall, width, height, bottom, top, rotation, forward_mm, gum_gap_mm, sides, molars,
-               gingival_heights=None, *, near_molar=False):
+               gingival_heights=None, *, near_molar=False, auto_molar=True):
     distances = np.arange(0, wall.length, 0.50)
     points = wall.at(distances)
     normals = wall.normal(distances)
@@ -123,15 +123,22 @@ def wall_sites(wall, width, height, bottom, top, rotation, forward_mm, gum_gap_m
             band = center + np.linspace(-width * 0.5 - 0.2, width * 0.5 + 0.2, max(8, int(width * 4)))
             strip = wall.at(band)
             letter_top = float(strip[:, 2].min()) - gum_gap_mm
+            if gingival_heights is not None:
+                seam = np.interp(np.mod(band, wall.length), wall.distances, gingival_heights)
+                letter_top = float(np.median(seam)) + height * 0.65 - gum_gap_mm
             if molar is not None:
-                if gingival_heights is not None:
-                    seam = np.interp(np.mod(band, wall.length), wall.distances, gingival_heights)
-                    letter_top = float(seam.min()) + 0.25 - gum_gap_mm
-                letter_top = min(letter_top, molar[2])
+                # Stored molar Z is already 0.35 mm below the lower crown.
+                # Align the top of the letters to the gingival edge of the crown.
+                ceiling = molar[2] - max(0., gum_gap_mm)
+                letter_top = min(letter_top, ceiling) if gingival_heights is not None else ceiling
+            elif auto_molar and gingival_heights is None and letter_top - height < bottom + 0.85:
+                # A legacy guide may be a constant-height base section. Slide the
+                # label just enough to clear the bottom, still straddling the guide.
+                letter_top = min(bottom + 0.85 + height, letter_top + height / 2)
             if letter_top >= top:
                 return None
             elevation = letter_top - height
-            if elevation < bottom + 0.85 or np.min((strip[:, :2] @ rotation)[:, 1]) < y0 + 0.19 * (y1 - y0):
+            if elevation < bottom + 0.85 - 1e-6 or np.min((strip[:, :2] @ rotation)[:, 1]) < y0 + 0.19 * (y1 - y0):
                 return None
             if np.min((wall.normal(band) @ rotation)[:, 0] * side) < 0.12:
                 return None
@@ -163,7 +170,7 @@ def wall_sites(wall, width, height, bottom, top, rotation, forward_mm, gum_gap_m
             site = tested[index] if index in tested else candidate(index)
             if site is not None:
                 sites.append(site)
-            if len(sites) == (3 if near_molar else 6):
+            if len(sites) == (3 if near_molar else 12 if gingival_heights is not None else 6):
                 break
         yield sites
 
@@ -189,38 +196,132 @@ def outer_wall_interval(hit, center, normal):
     return max(intervals, key=lambda interval: interval[1], default=None)
 
 
+def groove_reference(xy, offsets):
+    """Fit the broad curvature with positive relief downweighted, preserving recesses."""
+    xy = np.asarray(xy)
+    x, y = ((xy - xy.mean(axis=0)) / np.maximum(np.ptp(xy, axis=0), 1e-6)).T
+    design = np.column_stack((np.ones_like(x), x, y, x*x, x*y, y*y))
+    weights = np.ones_like(offsets)
+    for _ in range(5):
+        coefficients = np.linalg.lstsq(design * weights[:, None], offsets * weights, rcond=None)[0]
+        trend = design @ coefficients
+        weights = np.where(offsets > trend + 0.04, 0.18, 1.)
+    return np.minimum(offsets, trend)
+
+
 def raised_wall_offsets(material_at, wall, site, arc, heights, height, depth):
     """Follow the actual outer surface where the text extends above the base seam."""
     _, elevation, band = site
     xy = wall.at(band)[:, :2]
     normals = wall.normal(band)
     reach = max(4.0, depth + 4.0)
-    rays = linestrings(np.stack((xy - reach * normals, xy + 2.0 * normals), axis=1))
+    rays = linestrings(np.stack((xy - reach * normals, xy + reach * normals), axis=1))
     offsets = []
-    for level in (elevation, elevation + 0.5 * height, elevation + height):
+    inners = []
+    levels = np.linspace(elevation, elevation + height, max(3, int(np.ceil(height / 0.5)) + 1))
+    for level in levels:
         try:
             material = material_at(level)
         except ValueError:
             return None
-        section = []
+        section, inside = [], []
         for center, normal, hit in zip(xy, normals, intersection(material, rays), strict=True):
             interval = outer_wall_interval(hit, center, normal)
             if interval is None:
                 return None
             inner, outer = interval
-            if outer >= 1.98 or outer - inner < depth + 0.60:
+            if outer >= reach - 0.02 or outer - inner < depth + 0.60:
                 return None
             section.append(outer)
-        if np.max(np.abs(np.diff(section)), initial=0) > 0.75:
+            inside.append(inner)
+        if np.max(np.abs(np.diff(section)), initial=0) > 1.25:
             return None
-        offsets.append(np.interp(arc, band, section))
-    t = np.clip(2 * heights / height, 0, 2)
-    low, mid, high = offsets
-    return np.where(t <= 1, low + t * (mid - low), mid + (t - 1) * (high - mid))
+        offsets.append(section)
+        inners.append(inside)
+    outside = np.asarray(offsets)
+    coordinates = np.column_stack([v.ravel() for v in np.meshgrid(band, levels)])
+    floor = groove_reference(coordinates, outside.ravel()).reshape(outside.shape)
+    if np.any(floor - depth - np.asarray(inners) < 0.59999):
+        return None
+    samples = np.c_[np.clip(heights + elevation, levels[0], levels[-1]), np.clip(arc, band[0], band[-1])]
+    def interpolate(field):
+        return RegularGridInterpolator((levels, band), field)(samples)
+    return interpolate(outside), interpolate(floor)
+
+
+def place_on_gum_rim(locator, wall, flat, site, depth, preview):
+    """Keep the baseline horizontal and measure the wall beneath each stroke."""
+    from vtkmodules.vtkCommonCore import vtkPoints, vtkIdList
+    from vtkmodules.vtkCommonDataModel import vtkGenericCell
+
+    center, elevation, _ = site
+    subdivided = flat.subdivide().subdivide()
+    pts = subdivided.vertices
+    samples, inverse = np.unique(pts[:, :2], axis=0, return_inverse=True)
+    # Parallel rays keep strokes from folding over one another at an uneven rim.
+    tangent = (wall.at(center + 1.5)[0, :2] - wall.at(center - 1.5)[0, :2]) * wall.direction
+    tangent /= max(np.linalg.norm(tangent), 1e-9)
+    points = np.c_[wall.at(center)[0, :2] + samples[:, :1] * tangent, elevation + samples[:, 1]]
+    normals = np.broadcast_to([tangent[1], -tangent[0], 0.], points.shape)
+    found, ids, cell = vtkPoints(), vtkIdList(), vtkGenericCell()
+    reach = max(6., depth + 3.)
+    outer, inner = np.empty(len(points)), np.empty(len(points))
+    tissue = np.empty(len(points))
+    pending = []
+    for i, (p, n) in enumerate(zip(points, normals)):
+        found.Reset()
+        ids.Reset()
+        locator.IntersectWithLine(p + reach*n, p - reach*n, 1e-7, found, ids, cell)
+        if not found.GetNumberOfPoints():
+            return None
+        levels = sorted(((np.asarray(found.GetPoint(j)) - p) @ n for j in range(found.GetNumberOfPoints())), reverse=True)
+        levels = [level for j, level in enumerate(levels) if j == 0 or levels[j-1] - level > 1e-4]
+        outer[i] = tissue[i] = levels[0]
+        if len(levels) % 2:
+            levels.append(-reach)
+        inner[i] = levels[1]
+        # At the scan seam a thin folded lip can sit just outside the wall.
+        # Anchor the floor in the underlying wall only for a shallow intervening
+        # gap and only when that wall retains material beyond the requested cut.
+        if (len(levels) >= 4 and levels[0] - levels[1] < depth + 0.30
+                and levels[0] - levels[2] < 2.5 and levels[1] - levels[2] < 1.
+                and levels[2] - levels[3] >= depth + 0.60):
+            tissue[i], inner[i] = levels[2:4]
+        elif (len(levels) >= 4 and levels[0] - levels[1] < depth + 0.30
+              and levels[0] - levels[2] <= 3.5 and levels[2] - levels[3] >= depth + 0.60):
+            pending.append((i, levels[2], levels[3]))
+    if pending:
+        # Confirm the deeper sheet against nearby supported strokes before
+        # crossing a fold in the gingival lip.
+        from scipy.spatial import cKDTree
+
+        support = tissue - inner >= depth + 0.60
+        if np.count_nonzero(support) >= 3:
+            tree = cKDTree(samples[support])
+            supported_depth = tissue[support]
+            for i, front, back in pending:
+                dist, idx = tree.query(samples[i], k=3)
+                if dist[-1] <= 1.5 and abs(np.median(supported_depth[idx]) - front) <= 0.65:
+                    tissue[i], inner[i] = front, back
+    if np.any(tissue - inner < depth + 0.30):
+        return None
+    floor = np.maximum(groove_reference(samples, tissue) - depth, inner + 0.30)
+    fraction = pts[:, 2] / (depth + 0.48)
+    offsets = (outer[inverse] + 0.08 if preview else
+               floor[inverse] + fraction * (outer.max() + 0.6 - floor[inverse]))
+    positions = points[inverse] + normals[inverse] * offsets[:, None]
+    if preview:
+        return lettering_preview(subdivided, positions)
+    subdivided.vertices = positions
+    if subdivided.volume < 0:
+        subdivided.invert()
+    return subdivided if subdivided.is_volume else None
 
 
 def place_lettering(material_at, wall, flat, site, height, depth, *, follow_surface, preview):
     center, elevation, band = site
+    if follow_surface:
+        flat = flat.subdivide().subdivide()
     strip = wall.at(band)
     normals = wall.normal(band)
     # Check that the wall still contains material deeper than the cutter at
@@ -232,7 +333,11 @@ def place_lettering(material_at, wall, flat, site, height, depth, *, follow_surf
         profile = raised_wall_offsets(material_at, wall, site, arc, flat_points[:, 1], height, depth)
         if profile is None:
             return None
-        offset = offset + profile
+        outside, floor = profile
+        fraction = flat_points[:, 2] / (depth + 0.48)
+        # Start every stroke above the highest sampled relief, including the
+        # middle of long triangles spanning the edge of a raised gingival lip.
+        offset = offset + (outside if preview else floor + fraction * (outside.max() + 1.0 - floor))
     else:
         xy = strip[:, :2]
         guard_offset = -(depth + 0.60)
@@ -283,6 +388,27 @@ def _lettering_layout(mesh, text, cut_height, rear_rotation, text_height, depth,
     if guide is None:
         guide = inferred_wall(mesh, cut_height)
     guide = np.asarray(guide)
+    recovered_rim = None
+    if (auto_molar and "engraving_wall" in mesh.metadata and np.ptp(guide[:, 2]) < 0.01
+            and not len(mesh.metadata.get("engraving_molar_targets", ()))
+            and not len(mesh.metadata.get("engraving_tooth_columns", ()))):
+        # Older reviews sometimes store a horizontal section several mm below
+        # the real rim. Trace only upright walls connected to the bottom.
+        from scipy.spatial import cKDTree
+        upright = np.abs(mesh.face_normals[:, 2]) < 0.08
+        adj = mesh.face_adjacency
+        labels = trimesh.graph.connected_component_labels(adj[upright[adj].all(axis=1)], node_count=len(mesh.faces))
+        seed = upright & (mesh.vertices[mesh.faces, 2].min(axis=1) < mesh.bounds[0, 2] + 0.3)
+        wall_faces = upright & np.isin(labels, np.unique(labels[seed]))
+        vertices = mesh.vertices[np.unique(mesh.faces[wall_faces])]
+        if len(vertices):
+            neighbors = cKDTree(vertices[:, :2]).query_ball_point(guide[:, :2], 0.65)
+            guide = guide.copy()
+            for j, indices in enumerate(neighbors):
+                if indices:
+                    guide[j, 2] = max(guide[j, 2], vertices[indices, 2].max() - 0.25)
+            if np.ptp(guide[:, 2]) > 0.5:
+                recovered_rim = np.r_[guide[:, 2], guide[0, 2]]
     bottom, top = mesh.bounds[:, 2]
     if gum_gap_mm < float(guide[:, 2].min()) - top:
         raise ValueError("The selected gum line offset places the text above the model. Choose a value closer to zero.")
@@ -294,12 +420,17 @@ def _lettering_layout(mesh, text, cut_height, rear_rotation, text_height, depth,
     # The generated shoulder is below the retained scan rim. Aim near the
     # gingiva before trying lower placements on the same side of the base.
     positions = [(gum_gap_mm, None)]
-    if len(molars):
+    wall.gum_rim = None
+    if recovered_rim is not None:
+        wall.gum_rim = recovered_rim
+        # The recoverable upright section ends below the rounded shoulder.
+        positions = [(gum_gap_mm - lift, recovered_rim) for lift in (2.5, 2., 1., 0., -1.)] + positions
+    if len(molars) or (auto_molar and "engraving_tooth_columns" in mesh.metadata):
         gingival = np.asarray(mesh.metadata.get("engraving_gingival_heights", []))
         if gingival.shape == (len(guide),):
-            positions.insert(0, (gum_gap_mm, np.r_[gingival, gingival[0]]))
-        elif gum_gap_mm >= 0:
-            positions.insert(0, (-0.75, None))
+            rim = np.r_[gingival, gingival[0]]
+            wall.gum_rim = rim
+            positions = [(gum_gap_mm + drop, rim) for drop in (0., 0.5, 1., 2.)] + positions
     sides = {"both": (-1, 1), "left": (-1,), "right": (1,)}[wall_side]
     x0, y0, x1, y1 = shape.bounds
     width_factors = (1.0, 0.90, 0.82) if autofit else (1.0,)
@@ -322,7 +453,8 @@ def _lettering_layout(mesh, text, cut_height, rear_rotation, text_height, depth,
         for width_factor in width_factors:
             width = height * width_factor * aspect
             for gap, gingival in positions:
-                sites = list(wall_sites(wall, width, height, bottom, top, rotation, forward_mm, gap, sides, molars, gingival))
+                sites = list(wall_sites(wall, width, height, bottom, top, rotation, forward_mm, gap, sides, molars,
+                                        gingival, auto_molar=auto_molar))
                 if all(sites):
                     yield wall, height, lettering(height, width_factor), sites, gap < 0 or gingival is not None
 
@@ -332,8 +464,7 @@ def _lettering_cap(flat):
     return np.asarray(flat.faces)[(points[flat.faces, 2] == points[:, 2].max()).all(axis=1)]
 
 
-def _manual_lettering_layout(text, text_height, depth, font, autofit, placement):
-    shape = lettering_shape(text, font)
+def _manual_frame(placement):
     origin, normal, up = (np.asarray(value, dtype=float) for value in placement)
     normal = normal / np.linalg.norm(normal)
     right = np.cross(up, normal)
@@ -341,6 +472,12 @@ def _manual_lettering_layout(text, text_height, depth, font, autofit, placement)
         right = np.cross(np.eye(3)[np.argmin(np.abs(normal))], normal)
     right = right / np.linalg.norm(right)
     basis = np.vstack((right, np.cross(normal, right), normal))
+    return origin, basis
+
+
+def _manual_lettering_layout(text, text_height, depth, font, autofit, placement):
+    shape = lettering_shape(text, font)
+    origin, basis = _manual_frame(placement)
     for height in lettering_heights(text_height, autofit):
         for width in ((1.0, 0.9, 0.82) if autofit else (1.0,)):
             flat = cutter_mesh(shape, height, depth, width)
@@ -355,8 +492,108 @@ def _manual_support_error(surface, points, normal, depth):
         if not len(hits) or (hits[0] - point) @ normal < -depth + 0.025:
             return "Part of the text misses the wall. Pick a flatter spot away from the edges, or reduce the letter height."
         if len(hits) > 1:
-            return f"The wall is too thin or interrupted for {depth:g} mm of engraving. Reduce Depth or pick a thicker surface."
+            thickness = abs(float((hits[0] - hits[1]) @ normal))
+            return (f"The wall is too thin or interrupted for {depth:g} mm of engraving. "
+                    f"Two surfaces were detected {thickness:.2f} mm apart under the text. "
+                    "Reduce Depth or pick a thicker surface.")
     return None
+
+
+def freehand_cutter(mesh, text, font, height, depth, placement, *, locator=None, complete=False, hollow=False):
+    from .printable_edit import patch_locator
+
+    if locator is None:
+        locator = patch_locator(mesh)
+    points, faces, contact, cosine, normal = _project_freehand(
+        locator, text, font, height, placement,
+    )
+    if complete and not contact.all():
+        return None
+    faces = faces[contact[faces].all(axis=1)]
+    if not len(faces):
+        raise ValueError("The text does not overlap the picked surface.")
+    # Offset along parallel rays to keep the glyph outlines aligned. On a
+    # sloped facet the ray travels farther to reach the requested normal depth.
+    n = len(points)
+    origin, basis = _manual_frame(placement)
+    local = (points[contact] - origin) @ basis.T
+    extra = np.zeros(n)
+    extra[contact] = local[:, 2] - groove_reference(local[:, :2], local[:, 2])
+    travel = depth / np.maximum(cosine, 0.45) + extra
+    top = local[:, 2].max() + 1.5
+    cap = points + (top - (points - origin) @ normal)[:, None] * normal
+    vertices = np.vstack((cap, points - travel[:, None] * normal))
+    if hollow or mesh.metadata.get("model_type") == "Hollow":
+        from vtkmodules.vtkCommonCore import reference
+        t, sub, cell = reference(0.), reference(0), reference(0)
+        hit, param = [0.] * 3, [0.] * 3
+        for i in np.unique(faces):
+            if locator.IntersectWithLine(points[i] - 0.01 * normal, vertices[n+i] - 0.20 * normal,
+                                         1e-7, t, hit, param, sub, cell):
+                if complete:
+                    return None
+                raise ValueError("The engraving floor would enter the Hollow cavity. Move the text or reduce depth.")
+    edges = trimesh.geometry.faces_to_edges(faces)
+    boundary = edges[trimesh.grouping.group_rows(np.sort(edges, axis=1), require_count=1)]
+    a, b = boundary.T
+    shell = np.vstack((faces, faces[:, ::-1] + n, np.c_[b, a, a+n], np.c_[b, a+n, b+n]))
+    cutter = trimesh.Trimesh(vertices, shell, process=False)
+    cutter.remove_unreferenced_vertices()
+    return cutter
+
+
+@lru_cache(maxsize=8)
+def _freehand_label(text, font):
+    flat = cutter_mesh(lettering_shape(text, font), 1.0, 0.3)
+    points = flat.vertices.copy()
+    points[:, 1] -= 0.5
+    points[:, 2] = 0
+    return lettering_preview(flat, points).subdivide().subdivide()
+
+
+def _project_freehand(locator, text, font, height, placement):
+    """Drape glyph samples onto the outward-facing sheet near the picked point."""
+    from vtkmodules.vtkCommonCore import reference
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    label = _freehand_label(text, font)
+    origin, basis = _manual_frame(placement)
+    normal = basis[2]
+    points = label.vertices * height @ basis + origin
+    contact = np.zeros(len(points), dtype=bool)
+    cosine = np.ones(len(points))
+    reach = np.clip(np.ptp(label.vertices[:, 0]) * height * 0.45, 3., 12.)
+    surface = locator.GetDataSet()
+    hit_cells = np.full(len(points), -1, dtype=int)
+    intersections = points.copy()
+    t, sub, cell = reference(0.), reference(0), reference(0)
+    hit, param = [0.] * 3, [0.] * 3
+    for i, p in enumerate(points):
+        if locator.IntersectWithLine(p + reach * normal, p - reach * normal, 1e-7,
+                                     t, hit, param, sub, cell):
+            hit_cells[i] = int(cell)
+            intersections[i] = hit
+    found = np.flatnonzero(hit_cells >= 0)
+    indices = vtk_to_numpy(surface.GetPolys().GetConnectivityArray()).reshape(-1, 3)
+    triangles = vtk_to_numpy(surface.GetPoints().GetData())[indices[hit_cells[found]]]
+    facets = trimesh.triangles.cross(triangles)
+    alignment = (facets @ normal) / np.maximum(np.linalg.norm(facets, axis=1), 1e-12)
+    good = alignment >= 0.18
+    contact[found[good]] = True
+    cosine[found[good]] = alignment[good]
+    # Do not bridge separate sheets across a sudden jump in ray distance.
+    edges = label.edges_unique
+    a, b = edges[contact[edges].all(axis=1)].T
+    jump = np.abs((intersections[a] - intersections[b]) @ normal)
+    discontinuous = jump > 0.35 + 4.5 * np.linalg.norm(points[a] - points[b], axis=1)
+    contact[a[discontinuous]] = contact[b[discontinuous]] = False
+    points[contact] = intersections[contact]
+    return points, label.faces, contact, cosine, normal
+
+
+def freehand_preview(locator, text, font, height, depth, placement):
+    points, faces, contact, _, normal = _project_freehand(locator, text, font, height, placement)
+    return trimesh.Trimesh(points + 0.05 * normal, faces, process=False), contact
 
 
 def validate_engraving_depth(mesh, depth):
@@ -385,15 +622,19 @@ def backed_lettering(flat, depth, sample, to_world, cap_is_clear, *, preview):
     profile = sample(xs, ys[order])
     if profile is None:
         return None
-    outer, inner, _ = profile[:, np.argsort(order)]
-    missing = depth + 0.65 - (outer - inner)
+    outer, inner, next_surface = profile[:, np.argsort(order)]
+    grid = np.column_stack([coord.ravel() for coord in np.meshgrid(xs, ys)])
+    floor = groove_reference(grid, outer.ravel()).reshape(outer.shape)
+    missing = depth + 0.65 - (floor - inner)
+    if np.any((missing > 0) & (floor - depth - 0.85 <= next_surface)):
+        return None
     backing_depth = depth + 0.65
     if (not np.any(missing > 0) or np.max(np.abs(np.diff(outer, axis=0))) > 0.45
             or np.max(np.abs(np.diff(outer, axis=1))) > 0.45):
         return None
     profile_at = RegularGridInterpolator((ys, xs), outer)
     outside = profile_at(points[:, [1, 0]])
-    grid = np.column_stack([coord.ravel() for coord in np.meshgrid(xs, ys)])
+    floor_at = RegularGridInterpolator((ys, xs), floor)
     corners = np.arange(len(grid)).reshape(len(ys), len(xs))
     a, b = corners[:-1, :-1].ravel(), corners[:-1, 1:].ravel()
     c, d = corners[1:, :-1].ravel(), corners[1:, 1:].ravel()
@@ -401,13 +642,14 @@ def backed_lettering(flat, depth, sample, to_world, cap_is_clear, *, preview):
     backing = trimesh.creation.extrude_triangulation(grid, faces, backing_depth - 0.20)
     x, y, z = np.asarray(backing.vertices).T
     outer_cap = backing.faces[(z[backing.faces] == z.max()).all(axis=1)]
-    backing.vertices = to_world(x, y, profile_at(np.c_[y, x]) + z - backing_depth)
+    backing.vertices = to_world(x, y, np.where(z > 0, profile_at(np.c_[y, x]), floor_at(np.c_[y, x])) + z - backing_depth)
     if not cap_is_clear(backing.vertices, outer_cap):
         return None
     if preview:
         return lettering_preview(flat, to_world(points[:, 0], points[:, 1], outside + 0.08)), None
     cutter = flat.copy()
-    cutter.vertices = to_world(points[:, 0], points[:, 1], outside + points[:, 2] - depth)
+    cutter.vertices = to_world(points[:, 0], points[:, 1],
+                               np.where(points[:, 2] > 0, outside, floor_at(points[:, [1, 0]])) + points[:, 2] - depth)
     for volume in (cutter, backing):
         if volume.volume < 0:
             volume.invert()
@@ -421,7 +663,7 @@ def _backing_row_fits(row, depth):
     thickness = outer - inner
     required = depth + 0.65
     return not (
-        np.any(thickness < 0.40) or np.any(required - thickness > 1.0)
+        np.any(thickness < 0.40)
         or np.any((thickness < required) & (outer - required - 0.20 <= next_surface))
     )
 
@@ -475,7 +717,8 @@ def manual_backing_profile(poly, to_world, xs, ys, depth):
 
 
 def _position_engraving(mesh, text, *, cut_height, rear_rotation, text_height, depth, font,
-                        forward_mm, gum_gap_mm, autofit, wall_side, manual_placement, auto_molar, preview, hollow):
+                        forward_mm, gum_gap_mm, autofit, wall_side, manual_placement, auto_molar, preview, hollow,
+                        protected_surface=None, anchors=None, rim_level=None):
     validate_engraving_depth(mesh, depth)
 
     @cache
@@ -529,6 +772,26 @@ def _position_engraving(mesh, text, *, cut_height, rear_rotation, text_height, d
     triangles_z = heights[np.asarray(mesh.faces)]
     lower, upper = triangles_z.min(axis=1), triangles_z.max(axis=1)
 
+    tooth_bounds = None
+    if protected_surface is not None and len(protected_surface):
+        from scipy.spatial import cKDTree
+
+        # Include gingiva/tooth transition triangles and a clearance margin.
+        nearest = cKDTree(protected_surface).query(mesh.vertices, distance_upper_bound=0.25)[0]
+        marked = np.isfinite(nearest)[mesh.faces].any(axis=1)
+        triangles = mesh.vertices[mesh.faces[marked]]
+        tooth_bounds = (np.vstack((triangles.min(axis=1), protected_surface)) - 0.25,
+                       np.vstack((triangles.max(axis=1), protected_surface)) + 0.25)
+
+    columns = np.asarray(mesh.metadata.get("engraving_tooth_columns", []))
+    def clears_teeth(part):
+        if len(columns) and hits_tooth_columns(part, columns):
+            return False
+        if tooth_bounds is None:
+            return True
+        lo, hi = part.bounds
+        return not np.any(np.all(tooth_bounds[0] <= hi, axis=1) & np.all(tooth_bounds[1] >= lo, axis=1))
+
     @lru_cache(maxsize=192)
     def section_at(level):
         tolerance = trimesh.constants.tol.merge
@@ -550,17 +813,61 @@ def _position_engraving(mesh, text, *, cut_height, rear_rotation, text_height, d
         mesh, text, cut_height, rear_rotation, text_height, depth, font,
         forward_mm, gum_gap_mm, autofit, wall_side, auto_molar,
     ):
+        if tooth_bounds is not None or len(columns) or (auto_molar and len(mesh.metadata.get("engraving_molar_targets", ()))):
+            # Rank local shifts from the preferred molar site by travel in mm.
+            bottom = mesh.bounds[0, 2] + 0.85
+            sides = [sorted(
+                ((c, z - drop, band) for c, z, band in sites for drop in (0., 0.5, 1., 2., 3.)
+                 if z - drop >= bottom),
+                key=lambda site: np.hypot(site[0] - sites[0][0], site[1] - sites[0][1]),
+            ) for sites in sides]
+        if anchors is not None:
+            for anchor, sites in zip(anchors, sides, strict=True):
+                xy = wall.guide[:-1, :2]
+                center = wall.distances[np.argmin(np.linalg.norm(xy - anchor[:2], axis=1))]
+                elevation = anchor[2] - height
+                if sites and elevation >= max(mesh.bounds[0, 2] + 0.85, sites[0][1] - 0.25):
+                    band = sites[0][2] - sites[0][0] + center
+                    # Prefer the displayed height on the same wall. Small arc
+                    # shifts can find support under the end letters of a long name.
+                    sites[:0] = [(center + shift, elevation, band + shift)
+                                 for shift in (0., -0.75, 0.75, -1.5, 1.5, -3., 3.)]
+        if rim_level is not None and wall.gum_rim is not None:
+            for sites in sides:
+                center, _, band = sites[0]
+                sites[:0] = [(center + shift, rim_level - drop, band + shift)
+                             for drop in (0., 0.25, 0.5)
+                             for shift in (0., -1., 1., -2., 2., -3., 3., -4., 4.)]
+            rim_level = None
         lettering = []
         for sites in sides:
             for site in sites:
-                part = place_lettering(
-                    material_at, wall, flat, site, height, depth, follow_surface=follow_surface, preview=preview,
-                )
-                if part is not None:
+                if follow_surface and wall.gum_rim is not None:
+                    part = place_on_gum_rim(backing_locator(), wall, flat, site, depth, preview)
+                else:
+                    part = place_lettering(
+                        material_at, wall, flat, site, height, depth,
+                        follow_surface=follow_surface or tooth_bounds is not None or bool(len(columns)), preview=preview,
+                    )
+                if part is not None and clears_teeth(part):
                     lettering.append((part, None))
                     break
             else:
-                lettering.append(None)
+                # A section of the rectangular text band can miss the wall
+                # between letters. Try just the actual strokes at nearby sites.
+                direct = None
+                for center, elevation, _ in sites[:3]:
+                    xy = wall.at(center)[0, :2]
+                    normal = np.r_[wall.normal(center)[0], 0.]
+                    placement = (np.r_[xy, elevation + height / 2], normal, [0., 0., 1.])
+                    candidate = freehand_cutter(mesh, text, font, height, depth, placement,
+                                                locator=backing_locator(), complete=True, hollow=hollow)
+                    if candidate is not None and clears_teeth(candidate):
+                        if preview:
+                            candidate, _ = freehand_preview(backing_locator(), text, font, height, depth, placement)
+                        direct = (candidate, None)
+                        break
+                lettering.append(direct)
             if lettering[-1] is None and not hollow:
                 break
         if all(part is not None for part in lettering):
@@ -585,14 +892,21 @@ def _position_engraving(mesh, text, *, cut_height, rear_rotation, text_height, d
                     lambda xs, ys: wall_backing_profile(material_at, wall, center, elevation, xs, ys, depth),
                     to_world, cap_is_clear, preview=preview,
                 )
-                if backed is not None:
+                if backed is not None and all(clears_teeth(p) for p in backed if p is not None):
                     lettering.append(backed)
                     break
             else:
                 break
         if len(lettering) == len(sides):
             return lettering, height
-    raise ValueError("There is not enough continuous wall at this position and depth. Try a smaller height, less depth or one side.")
+    raise ValueError("Automatic engraving could not fit the full text on a continuous wall at the requested position and depth.")
+
+
+def hits_tooth_columns(part, columns):
+    lo, hi = part.bounds
+    xy = columns[:, :2] * 0.5
+    return np.any(((xy <= hi[:2] + 0.25) & (xy + 0.5 >= lo[:2] - 0.25)).all(axis=1)
+                  & (columns[:, 2] <= hi[2] + 0.25))
 
 
 def preview_engraving(mesh, text, *, cut_height=None, rear_rotation=None,
@@ -606,6 +920,66 @@ def preview_engraving(mesh, text, *, cut_height=None, rear_rotation=None,
         hollow=mesh.metadata.get("model_type") == "Hollow" if hollow is None else hollow,
     )
     return trimesh.util.concatenate([part for part, _ in lettering]), height
+
+
+def automatic_engraving_plan(mesh, text, *, hollow, protected_surface=None, **options):
+    if (options["wall_side"] == "both" and options["text_height"] and not options["autofit"]
+            and options["manual_placement"] is None):
+        # A difficult wall must not force the other name down to its fallback level.
+        parts = []
+        level = None
+        if (options["auto_molar"] and not len(mesh.metadata.get("engraving_tooth_columns", ()))
+                and not len(mesh.metadata.get("engraving_molar_targets", ()))):
+            layout = next(_lettering_layout(
+                mesh, text, options["cut_height"], options["rear_rotation"], options["text_height"],
+                options["depth"], options["font"], options["forward_mm"], options["gum_gap_mm"],
+                False, "both", True,
+            ), None)
+            if layout and layout[0].gum_rim is not None:
+                level = np.mean([sites[0][1] for sites in layout[3]])
+        for side in ("left", "right"):
+            side_options = {**options, "wall_side": side}
+            if level is None:
+                single, height = automatic_engraving_plan(
+                    mesh, text, hollow=hollow, protected_surface=protected_surface, **side_options)
+            else:
+                single, height = _position_engraving(
+                    mesh, text, hollow=hollow, protected_surface=protected_surface,
+                    preview=False, rim_level=level, **side_options)
+            parts.extend(single)
+        return parts, height
+    anchors = None
+    if (options["text_height"] or 0) > 1.8 and "engraving_wall" in mesh.metadata:
+        try:
+            reference, _ = _position_engraving(
+                mesh, text, **{**options, "text_height": 1.8, "autofit": True},
+                preview=True, hollow=hollow, protected_surface=protected_surface,
+            )
+        except ValueError:
+            pass
+        else:
+            anchors = [np.r_[part.bounds.mean(axis=0)[:2], part.bounds[1, 2]] for part, _ in reference]
+    return _position_engraving(mesh, text, **options, preview=False, hollow=hollow,
+                               protected_surface=protected_surface, anchors=anchors)
+
+
+def engraving_contact_patch(mesh, plan):
+    """Extract the original surface inside the exact Boolean cutters used on Apply."""
+    from experiments.widened_base_example import as_manifold
+
+    original = as_manifold(mesh).as_original()
+    patches = []
+    for cutter, _ in plan[0]:
+        clipped = (original ^ as_manifold(cutter)).to_mesh64()
+        for owner, start, stop in zip(clipped.run_original_id, clipped.run_index[:-1], clipped.run_index[1:], strict=True):
+            if owner == original.original_id() and stop > start:
+                patch = trimesh.Trimesh(clipped.vert_properties[:, :3],
+                                        clipped.tri_verts[int(start)//3:int(stop)//3], process=False)
+                patch.remove_unreferenced_vertices()
+                patches.append(patch)
+    if not patches:
+        raise ValueError("The lettering does not touch the model.")
+    return trimesh.util.concatenate(patches)
 
 
 class EngravingVolumeError(ValueError):
@@ -669,15 +1043,15 @@ def _separate_touching_edges(solid, mesh):
 def engrave_name(mesh, text, *, cut_height=None, rear_rotation=None, hollow=False,
                  text_height=None, depth=0.30, font="Arial", forward_mm=6.0, gum_gap_mm=0.15,
                  autofit=True, wall_side="both", manual_placement=None, auto_molar=True, protected_surface=None,
-                 progress=None):
+                 progress=None, freehand=False, prepared_plan=None):
     options = dict(cut_height=cut_height, rear_rotation=rear_rotation, hollow=hollow,
                    text_height=text_height, depth=depth, font=font, forward_mm=forward_mm,
                    autofit=autofit, wall_side=wall_side, manual_placement=manual_placement,
-                   auto_molar=auto_molar, protected_surface=protected_surface, progress=progress)
+                   auto_molar=auto_molar, protected_surface=protected_surface, progress=progress, freehand=freehand, prepared_plan=prepared_plan)
     try:
         return _engrave_at_gap(mesh, text, gum_gap_mm=gum_gap_mm, **options)
     except EngravingVolumeError as error:
-        if manual_placement is not None or not autofit:
+        if manual_placement is not None or prepared_plan is not None:
             raise
         for offset in (0.1, -0.1):
             if progress:
@@ -691,7 +1065,7 @@ def engrave_name(mesh, text, *, cut_height=None, rear_rotation=None, hollow=Fals
 
 def _engrave_at_gap(mesh, text, *, cut_height, rear_rotation, hollow, text_height, depth, font,
                     forward_mm, gum_gap_mm, autofit, wall_side, manual_placement, auto_molar,
-                    protected_surface, progress):
+                    protected_surface, progress, freehand=False, prepared_plan=None):
     from manifold3d import Manifold, OpType
 
     from .catalog import validate_final_mesh
@@ -700,11 +1074,24 @@ def _engrave_at_gap(mesh, text, *, cut_height, rear_rotation, hollow, text_heigh
 
     if progress is not None:
         progress("finding a safe position")
-    cutters, height = _position_engraving(
-        mesh, text, cut_height=cut_height, rear_rotation=rear_rotation, text_height=text_height,
-        depth=depth, font=font, forward_mm=forward_mm, gum_gap_mm=gum_gap_mm, autofit=autofit,
-        wall_side=wall_side, manual_placement=manual_placement, auto_molar=auto_molar, preview=False, hollow=hollow,
-    )
+    if prepared_plan is not None:
+        cutters, height = prepared_plan
+    elif freehand and manual_placement is not None:
+        validate_engraving_depth(mesh, depth)
+        height = text_height if text_height is not None else 1.8
+        cutters = [(freehand_cutter(mesh, text, font, height, depth, manual_placement, hollow=hollow), None)]
+        columns = np.asarray(mesh.metadata.get("engraving_tooth_columns", []))
+        if len(columns) and hits_tooth_columns(cutters[0][0], columns):
+            raise ValueError("The lettering is too close to a recognized tooth. Move it toward the base.")
+    else:
+        planner = automatic_engraving_plan if manual_placement is None else _position_engraving
+        extra = {} if manual_placement is None else {"preview": False}
+        cutters, height = planner(
+            mesh, text, cut_height=cut_height, rear_rotation=rear_rotation, text_height=text_height,
+            depth=depth, font=font, forward_mm=forward_mm, gum_gap_mm=gum_gap_mm, autofit=autofit,
+            wall_side=wall_side, manual_placement=manual_placement, auto_molar=auto_molar,
+            hollow=hollow, protected_surface=protected_surface, **extra,
+        )
     if progress is not None:
         progress("cutting the letters")
     result = as_manifold(mesh)
@@ -739,6 +1126,17 @@ def _engrave_at_gap(mesh, text, *, cut_height, rear_rotation, hollow, text_heigh
         progress("validating the result")
     # Validate at binary STL precision without serializing and reloading the triangles.
     output = trimesh.Trimesh(raw.vert_properties[:, :3].astype(np.float32), raw.tri_verts)
+    if output.is_volume and output.body_count > 1 and mesh.is_volume and mesh.body_count == 1:
+        pieces = sorted(result.decompose(), key=lambda p: p.volume(), reverse=True)
+        def engraving_speck(piece):
+            lo, hi = np.reshape(piece.bounding_box(), (2, 3))
+            return (0 < piece.volume() < 1e-4 and np.linalg.norm(hi - lo) < 0.15
+                    and any(np.all(lo >= tool.bounds[0] - 0.15) and np.all(hi <= tool.bounds[1] + 0.15)
+                            for tool, _ in cutters))
+        if len(pieces) > 1 and all(engraving_speck(piece) for piece in pieces[1:]):
+            result = pieces[0]
+            raw = result.to_mesh64()
+            output = trimesh.Trimesh(raw.vert_properties[:, :3].astype(np.float32), raw.tri_verts)
     if not output.is_volume or output.body_count != 1:
         # An intersection very close to a vertex can weld two ends of an
         # engraving edge together when converted to binary STL precision.

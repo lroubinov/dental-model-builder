@@ -59,6 +59,19 @@ def test_batch_history_finds_legacy_neighbors_and_keeps_start_date_after_edit(tm
     assert [date for _, date, _ in found] == [300, 200, 100]
 
 
+def test_changed_export_folder_survives_reopen_and_receives_ready_stls(tmp_path):
+    stage = tmp_path / "staging"
+    stage.mkdir()
+    destination = tmp_path / "exports"
+    destination.mkdir()
+    (stage / "ready.stl").write_bytes(b"prepared")
+    run = batch.BatchRun(stage, [batch.BatchItem("scan.stl", artifact="ready.stl")])
+    run.set_export_directory(destination)
+    reopened = batch.BatchRun.from_report(stage / "batch_report.json")
+    assert reopened.export_ready() == (1, [])
+    assert (destination / "ready.stl").read_bytes() == b"prepared"
+
+
 def test_delete_saved_batch_removes_staged_files_only(tmp_path):
     root = tmp_path / "DentalBatch_example"
     root.mkdir()

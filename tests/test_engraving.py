@@ -50,9 +50,8 @@ def test_automatic_engraving_retries_only_volume_failures(monkeypatch):
     assert engrave_name(mesh, "Test", gum_gap_mm=-3.2, depth=0.85) is mesh
     assert gaps == pytest.approx([-3.2, -3.1])
     gaps.clear()
-    with pytest.raises(engraving.EngravingVolumeError):
-        engrave_name(mesh, "Test", autofit=False)
-    assert len(gaps) == 1
+    assert engrave_name(mesh, "Test", depth=0.85, autofit=False) is mesh
+    assert len(gaps) == 2
 
 
 def test_create_worker_engraves_even_if_trimmed_scan_has_no_orientation_landmarks(monkeypatch, tmp_path):
@@ -175,7 +174,7 @@ def test_detected_first_molar_moves_engraving_up_and_caps_its_height(monkeypatch
     rear, _ = preview_engraving(model, "Rona", auto_molar=False, **settings)
     assert abs(auto.vertices[:, 1].mean() + 2) < 2
     assert rear.vertices[:, 1].mean() > 3
-    assert np.isclose(auto.bounds[1, 2], 5.9)
+    assert np.isclose(auto.bounds[1, 2], 5.9 - 0.15)
     engraved = engrave_name(model, "Rona", **settings)
     assert engraved.is_volume
     assert app is not None
@@ -208,6 +207,107 @@ def test_hollow_tries_nearby_molar_site_before_building_backing(monkeypatch):
                                   wall_side="right", text_height=1.4)
     assert height == 1.4
     assert len(attempts) == 2 and np.all(np.abs(np.array(attempts) + 2) <= 3.0)
+    assert app is not None
+
+
+def test_automatic_engraving_moves_below_protected_tooth(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtGui import QGuiApplication
+
+    app = QGuiApplication.instance() or QGuiApplication([])
+    model = trimesh.creation.box([50, 36, 7])
+    model.apply_translation([0, 0, 3.5])
+    model.metadata["engraving_molar_targets"] = [[20, -2, 5.9]]
+    protected = np.array([[25., -2., 5.8]])
+    result = engrave_name(model, "Rona", cut_height=5.5, wall_side="right", text_height=1.4,
+                          autofit=False, protected_surface=protected)
+    recessed = result.vertices[np.isclose(result.vertices[:, 0], 24.7)]
+    assert len(recessed) and recessed[:, 2].max() < 5.8 - 0.25
+    assert app is not None
+
+
+def test_freehand_overhanging_text_is_partially_engraved(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtGui import QGuiApplication
+    from dental_model_builder.engraving import freehand_preview
+    from dental_model_builder.printable_edit import patch_locator
+
+    app = QGuiApplication.instance() or QGuiApplication([])
+    model = trimesh.creation.box([12, 40, 8])
+    placement = ([6, 0, 2], [1, 0, 0], [0, 0, 1])
+    _, contact = freehand_preview(patch_locator(model), "A", "Arial", 12, 0.85, placement)
+    assert contact.any() and not contact.all()
+    result = engrave_name(model, "A", text_height=12, depth=0.85, manual_placement=placement, freehand=True)
+    assert result.is_volume and result.volume < model.volume and result.metadata["engraved_height_mm"] == 12
+    assert app is not None
+
+
+def test_relief_uses_common_floor_and_respects_saved_tooth_map(monkeypatch):
+    from PySide6.QtGui import QGuiApplication
+    from dental_model_builder.engraving import freehand_cutter, engraving_geometry, raised_wall_offsets, BaseWall
+    from shapely.geometry import box
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QGuiApplication.instance() or QGuiApplication([])
+    model = trimesh.creation.box([8, 12, 6])
+    for _ in range(5):
+        model = model.subdivide()
+    vertices = model.vertices.copy()
+    outer = vertices[:, 0] == 4.
+    vertices[outer, 0] += 0.8 * np.exp(-(vertices[outer, 2] / 0.45)**2)
+    model.vertices = vertices
+    placement = ([4.8, 0, 0], [1, 0, 0], [0, 0, 1])
+    tool = freehand_cutter(model, "TEST", "Arial", 3., 0.3, placement)
+    center = tool.vertices[np.abs(tool.vertices[:, 2]) < 0.2]
+    assert center[:, 0].min() < 4.0 and center[:, 0].max() > 4.8
+
+    wall = BaseWall(np.array([[4., -6, 1], [4., 6, 1], [-4., 6, 1], [-4., -6, 1]]))
+    band = np.linspace(2, 10, 33)
+    def material(z):
+        return box(-4, -6, 4 + 0.8 * np.exp(-(z / 0.45)**2), 6)
+    surface, floor = raised_wall_offsets(material, wall, (6, -1.5, band), [6.], np.array([1.5]), 3., 0.3)
+    assert surface[0] > 0.75 and floor[0] < 0.3
+    model.metadata["engraving_tooth_columns"] = [[8, 0, 0.]]
+    assert "engraving_tooth_columns" in engraving_geometry(model)
+    with pytest.raises(ValueError, match="recognized tooth"):
+        engrave_name(model, "TEST", text_height=3., depth=0.3, manual_placement=placement, freehand=True)
+    assert app is not None
+
+
+def test_freehand_wraps_around_cylinder_beyond_tangent_cut_depth(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtGui import QGuiApplication
+    from dental_model_builder.engraving import freehand_preview
+    from dental_model_builder.printable_edit import patch_locator
+
+    app = QGuiApplication.instance() or QGuiApplication([])
+    model = trimesh.creation.cylinder(radius=18, height=14, sections=160)
+    place = ([18, 0, 0], [1, 0, 0], [0, 0, 1])
+    preview, contact = freehand_preview(patch_locator(model), "TEST", "Arial", 4, 0.30, place)
+    assert contact.all() and preview.vertices[:, 0].min() < 18 - 0.30
+    result = engrave_name(model, "TEST", text_height=4, depth=0.30, manual_placement=place, freehand=True)
+    distal = result.vertices[np.abs(result.vertices[:, 1]) > 4]
+    assert np.linalg.norm(distal[:, :2], axis=1).min() < 17.8
+    assert result.is_volume and app is not None
+
+
+def test_apply_uses_the_displayed_cutters_without_relocating(monkeypatch):
+    from PySide6.QtGui import QGuiApplication
+    from dental_model_builder import engraving
+    from dental_model_builder.gui import MainWindow
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QGuiApplication.instance() or QGuiApplication([])
+    mesh = trimesh.creation.box([40, 35, 12])
+    options = dict(text="Test", text_height=2.5, depth=0.85, font="Arial", autofit=False,
+                   wall_side="both", manual_placement=None, auto_molar=True, cut_height=4.,
+                   rear_rotation=None, forward_mm=6., gum_gap_mm=0.15)
+    plan, overlay = MainWindow._prepare_engraving_preview(mesh, options)
+    automatic = engraving.engrave_name(mesh, **options)
+    monkeypatch.setattr(engraving, "_position_engraving", lambda *a, **kw: pytest.fail("unexpected relocation"))
+    applied = engraving.engrave_name(mesh, prepared_plan=plan, **options)
+    assert overlay.area > 0 and np.allclose(np.abs(overlay.vertices[:, 0]), 20.)
+    assert np.array_equal(applied.faces, automatic.faces) and np.array_equal(applied.vertices, automatic.vertices)
     assert app is not None
 
 
@@ -253,16 +353,18 @@ def test_manual_preview_and_engraving_use_the_same_autofit_height(monkeypatch):
     assert app is not None
 
 
-@pytest.mark.parametrize("manual", [False, True])
-def test_thin_hollow_engraving_adds_backing_under_the_groove(monkeypatch, manual):
+@pytest.mark.parametrize(("manual", "wall", "depth"), [(False, 0.75, 0.90), (True, 0.75, 0.90),
+                                                       (True, 0.45, 0.85)])
+def test_thin_hollow_engraving_adds_backing_under_the_groove(monkeypatch, manual, wall, depth):
     from PySide6.QtGui import QGuiApplication
     from shapely.geometry import box, Polygon
 
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QGuiApplication.instance() or QGuiApplication([])
-    outline = Polygon(box(-6, -15, 6, 15).exterior.coords, [box(-5.25, -14.25, 5.25, 14.25).exterior.coords])
+    outline = Polygon(box(-6, -15, 6, 15).exterior.coords,
+                      [box(-6 + wall, -15 + wall, 6 - wall, 15 - wall).exterior.coords])
     mesh = trimesh.creation.extrude_polygon(outline, 7, engine="earcut")
-    options = {"cut_height": 5.0, "wall_side": "right", "text_height": 1.4, "depth": 0.9,
+    options = {"cut_height": 5.0, "wall_side": "right", "text_height": 1.4, "depth": depth,
                "hollow": True, "autofit": False}
     if manual:
         options["manual_placement"] = ([6., 0., 3.5], [1., 0., 0.], [0., 0., 1.])
@@ -270,8 +372,8 @@ def test_thin_hollow_engraving_adds_backing_under_the_groove(monkeypatch, manual
     assert height == 1.4 and len(preview.faces)
     result = engrave_name(mesh, "Rona", **options)
     assert result.metadata["engraving_has_backing"]
-    assert np.any(np.isclose(result.vertices[:, 0], 6.0 - 0.90))
-    assert np.any(np.isclose(result.vertices[:, 0], 6.0 - 1.55))
+    assert np.any(np.isclose(result.vertices[:, 0], 6.0 - depth))
+    assert np.any(np.isclose(result.vertices[:, 0], 6.0 - depth - 0.65))
     assert result.is_volume and np.allclose(result.bounds, mesh.bounds)
     verify_exported_opening(result)
     assert app is not None

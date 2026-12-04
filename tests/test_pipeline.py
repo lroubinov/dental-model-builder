@@ -64,6 +64,18 @@ def test_full_base_bridges_the_arch_center():
     )
 
 
+def test_wall_outline_bridges_small_flutes_without_filling_the_arch():
+    from experiments.build_trimmed_scan_base import smooth_wall_outline
+
+    border = Polygon([(0, 0), (10, 0), (10, 3), (9.6, 3.3), (10, 3.6),
+                      (10, 9), (7, 9), (7, 3), (3, 3), (3, 9), (0, 9)])
+    wall = smooth_wall_outline(border)
+    assert wall.covers(border)
+    assert wall.covers(Point(9.9, 3.3))
+    assert not wall.covers(Point(5, 5))
+    assert border.buffer(0.68).covers(wall)
+
+
 def test_tall_tooth_based_wall_is_editable_without_reaching_hollow_rim():
     from dental_model_builder.brush import brush_patch, triangle_neighbors
     from dental_model_builder.printable_edit import edit_printable
@@ -406,6 +418,42 @@ def test_manual_deletion_reuses_cached_labels_only_outside_recognized_teeth(monk
             assert np.array_equal(transferred, score[np.unique(original.faces[mask])])
 
 
+def test_recognition_recovers_from_unreadable_legacy_result(monkeypatch, tmp_path):
+    from pathlib import Path
+    from dental_model_builder import recognition_setup, tooth_based
+
+    runtime = tmp_path / "DentalModelSeg"
+    (runtime / "Scripts").mkdir(parents=True)
+    (runtime / "Scripts" / "python.exe").touch()
+    (runtime / "dentalmodelseg-official.pt").touch()
+    monkeypatch.setenv("DENTALMODELSEG_HOME", str(tmp_path))
+    monkeypatch.setattr(recognition_setup, "ensure_runtime", lambda *_: None)
+    scan = trimesh.creation.box()
+    prediction = tooth_based.surface(scan)
+    prediction.point_data["DentalModelSegLabel"] = np.array([2, 33] * 4)
+
+    def recognize(command, **kwargs):
+        prediction.save(Path(command[command.index("--out") + 1]) / "scan_pred.vtk")
+        return Mock(returncode=0)
+
+    worker = Mock(side_effect=recognize)
+    monkeypatch.setattr(tooth_based.subprocess, "run", worker)
+    def read(cache_only=False):
+        return tooth_based.saved_prediction(scan, False, lambda *_: None, cache_only=cache_only)[1]
+
+    expected = read()
+    shared, = (tmp_path / "tooth-predictions").glob("*.shared.vtk")
+    legacy = shared.with_suffix("").with_suffix(".vtk")
+    shared.rename(legacy)
+    np.testing.assert_array_equal(read(True), expected)
+    legacy.write_bytes(b"")
+    with pytest.raises(ModelBuildError, match="Turn off Reuse"):
+        read(True)
+    np.testing.assert_array_equal(read(), expected)
+    np.testing.assert_array_equal(read(True), expected)
+    assert worker.call_count == 2
+
+
 def test_cache_only_recognition_stops_on_cache_miss(monkeypatch, tmp_path):
     from dental_model_builder import tooth_based
 
@@ -460,6 +508,54 @@ def test_projected_seam_retries_a_local_trim_with_same_recognition(monkeypatch, 
     if approval == "batch_exception":
         assert any("too few reliable tooth surfaces" in warning for warning in result.warnings)
     assert any("shortened locally" in warning for warning in result.warnings)
+
+
+@pytest.mark.parametrize("preferred_fails", [False, True])
+@pytest.mark.parametrize("internal_fallback", [False, True])
+def test_local_edit_tries_last_successful_margin_before_auto(monkeypatch, preferred_fails, internal_fallback):
+    from dataclasses import replace
+    from dental_model_builder import tooth_based
+
+    scan = dental_like_open_scan()
+    closed = trimesh.creation.box()
+    recognition = object()
+    attempts = []
+    reused_fields = []
+    field = np.ones(len(scan.vertices))
+    reject = {None, 5.0}
+
+    def trim(source, settings, progress, *, trim_cache, **kwargs):
+        margin = None if settings.gingival_margin_auto else settings.gingival_margin_mm
+        attempts.append(margin)
+        reused_fields.append(trim_cache.distance)
+        trim_cache.distance = field
+        trim_cache.distance_margin = 6.0
+        region = scan.copy()
+        if internal_fallback and len(attempts) == 1 and margin is None and reject:
+            region.metadata["tooth_trim_fixed_fallback_mm"] = 4.5
+        return scan, region, np.zeros((0, 3)), []
+
+    def build(trimmed, protected, settings, progress):
+        if attempts[-1] in reject and "tooth_trim_fixed_fallback_mm" not in trimmed.metadata:
+            raise ValueError("No continuous Hollow opening")
+        return closed.copy(), []
+
+    monkeypatch.setattr(tooth_based, "trim_by_teeth", trim)
+    monkeypatch.setattr(tooth_based, "finish_tooth_model", build)
+    pipeline = DentalModelPipeline(process_preview=lambda *_: None)
+    settings = ModelSettings(model_type="Hollow", gingival_margin_auto=True, smart_cleanup=False)
+    original = pipeline.run(scan, settings, tooth_recognition=(recognition, None, []))
+    assert attempts == ([None] if internal_fallback else [None, 5.0, 4.5])
+    attempts.clear()
+    reused_fields.clear()
+    reject = {4.5} if preferred_fails else set()
+    monkeypatch.setattr(pipeline, "prepare_scan", lambda *_: pytest.fail("Prepared scan should be reused"))
+    edited = pipeline.run(scan, replace(settings, local_margin_edits=((0., 0., 0., 0.5),)),
+                          tooth_recognition=original.margin_edit_recognition, previous_cut=original)
+    assert attempts == ([4.5, None] if preferred_fails else [4.5])
+    assert reused_fields[0] is field
+    assert edited.margin_edit_settings.gingival_margin_auto
+    assert edited.margin_edit_attempt.automatic_margin == preferred_fails
 
 
 def test_older_tooth_recognition_settings_default_to_manual_approval(monkeypatch):

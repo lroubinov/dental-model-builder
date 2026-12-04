@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from io import BytesIO
 import os
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 import mapbox_earcut
@@ -24,6 +24,9 @@ from scipy.ndimage import (
     distance_transform_edt,
     label as label_components,
 )
+
+if TYPE_CHECKING:
+    from dental_model_builder.tooth_based import ToothTrimCache
 from scipy.spatial import Delaunay, cKDTree
 from shapely.geometry import Point, Polygon
 from shapely.ops import triangulate as shapely_triangulate
@@ -79,6 +82,8 @@ class ModelSettings:
     engraving_side: str = "both"
     engraving_auto_molar: bool = True
     local_margin_edits: tuple = ()
+    local_tooth_edits: tuple = ()
+    local_cut_strokes: tuple = ()
 
     @property
     def tooth_face_limit(self) -> int:
@@ -87,8 +92,8 @@ class ModelSettings:
     def validate(self) -> None:
         if self.engrave_name and not (np.isfinite(self.engraving_depth_mm) and self.engraving_depth_mm > 0):
             raise ModelBuildError("Engraving depth must be a positive, finite number of millimeters.")
-        if self.engrave_name and self.engraving_height_mm is not None and not 1.05 <= self.engraving_height_mm <= 4.0:
-            raise ModelBuildError("Engraving text height must be between 1.05 and 4 mm, or Auto.")
+        if self.engrave_name and self.engraving_height_mm is not None and not 1.05 <= self.engraving_height_mm <= 100.0:
+            raise ModelBuildError("Engraving text height must be between 1.05 and 100 mm, or Auto.")
         if self.engrave_name and not (0 <= self.engraving_forward_mm <= 25
                                      and np.isfinite(self.engraving_gum_gap_mm)
                                      and self.engraving_gum_gap_mm <= 5.0):
@@ -150,6 +155,14 @@ class MeshReport:
         )
 
 
+@dataclass(frozen=True)
+class SuccessfulCut:
+    automatic_margin: bool
+    margin_mm: float | None
+    protect_possible_tooth: bool
+    seam_center: np.ndarray | None
+
+
 @dataclass
 class PipelineResult:
     stages: dict[str, trimesh.Trimesh] = field(default_factory=dict)
@@ -162,6 +175,11 @@ class PipelineResult:
     engraving_source: trimesh.Trimesh | None = None
     margin_edit_settings: ModelSettings | None = None
     margin_edit_recognition: tuple | None = None
+    margin_edit_attempt: SuccessfulCut | None = None
+    margin_edit_source: trimesh.Trimesh | None = None
+    margin_edit_source_hash: int | None = None
+    margin_edit_prepared: tuple[trimesh.Trimesh, trimesh.Trimesh] | None = None
+    margin_edit_cache: ToothTrimCache | None = None
     build_settings: ModelSettings | None = None
 
     @property
@@ -183,9 +201,20 @@ def _as_mesh(loaded: trimesh.Trimesh | trimesh.Scene) -> trimesh.Trimesh:
 def _boundary_edges(mesh: trimesh.Trimesh) -> np.ndarray:
     if len(mesh.faces) == 0:
         return np.empty((0, 2), dtype=np.int64)
-    edges = np.sort(np.asarray(mesh.edges, dtype=np.int64), axis=1)
-    unique, counts = np.unique(edges, axis=0, return_counts=True)
-    return unique[counts == 1]
+    edges = np.asarray(mesh.edges)
+    low = edges.min()
+    high = edges.max()
+    if low < 0 or high >= 1 << 32:
+        unique, counts = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
+        return unique[counts == 1]
+    a, b = edges.T
+    # Sorting scalar keys yields the same lexicographic edge order as sorting
+    # integer pairs, while avoiding NumPy's slower structured-array sort.
+    keys = np.minimum(a, b).astype(np.uint64) << 32
+    keys |= np.maximum(a, b).astype(np.uint64)
+    unique, counts = np.unique(keys, return_counts=True)
+    boundary = unique[counts == 1]
+    return np.column_stack((boundary >> 32, boundary & 0xFFFFFFFF)).astype(np.int64)
 
 
 def _verified_cut_clearance(trimmed, protected, flagged):
@@ -2389,9 +2418,23 @@ class DentalModelPipeline:
     def run(
         self, source: trimesh.Trimesh, settings: ModelSettings | None = None,
         *, prepared_scan: tuple[trimesh.Trimesh, trimesh.Trimesh] | None = None, tooth_recognition=None,
+        previous_cut: PipelineResult | None = None,
     ) -> PipelineResult:
         settings = settings or ModelSettings()
         settings.validate()
+        if previous_cut is not None:
+            old = previous_cut.margin_edit_settings
+            if (previous_cut.margin_edit_source is not source or previous_cut.margin_edit_source_hash != hash(source)
+                    or old is None or tooth_recognition is None
+                    or tooth_recognition is not previous_cut.margin_edit_recognition
+                    or settings.source_is_oriented != old.source_is_oriented
+                    or settings.keep_component_ratio != old.keep_component_ratio
+                    or settings.model_scale_percent != old.model_scale_percent
+                    or settings.rotation_x_deg != old.rotation_x_deg or settings.rotation_y_deg != old.rotation_y_deg):
+                previous_cut = None
+            else:
+                prepared_scan = previous_cut.margin_edit_prepared
+                self.progress("Reusing the prepared scan and tooth recognition", 46)
         loaded_stage = source if settings.source_is_oriented else source.copy()
         result = PipelineResult(stages={"Loaded scan": loaded_stage})
         cleaned, scan_orientation = prepared_scan if prepared_scan is not None else self.prepare_scan(source, settings)
@@ -2495,8 +2538,30 @@ class DentalModelPipeline:
                         (replace(settings, gingival_margin_auto=False, gingival_margin_mm=margin), False, None)
                         for margin in (5.0, 4.5, 6.0)
                     )
-            failures = []
             trim_cache = ToothTrimCache()
+            preferred = previous_cut.margin_edit_attempt if previous_cut is not None else None
+            if preferred is not None:
+                attempt = replace(settings, gingival_margin_auto=preferred.automatic_margin,
+                                  gingival_margin_mm=preferred.margin_mm)
+                # A draft that skipped protection must not outrank the protected
+                # alternatives after the user changes the cut or corrects labels.
+                if preferred.protect_possible_tooth:
+                    if preferred.seam_center is None:
+                        candidates = deque(c for c in candidates if c[0] != attempt or not c[1])
+                    # Keep the normal candidates available even after a seam repair.
+                    candidates.appendleft((attempt, True, preferred.seam_center))
+                    label = "Auto" if preferred.automatic_margin else f"{preferred.margin_mm:g} mm"
+                    self.progress(f"Starting with the last successful cut ({label})", 55)
+            if previous_cut is not None and previous_cut.margin_edit_cache is not None:
+                prior_cache = previous_cut.margin_edit_cache
+                trim_cache.alignment = prior_cache.alignment
+                if settings.local_tooth_edits == previous_cut.margin_edit_settings.local_tooth_edits:
+                    trim_cache.distance = prior_cache.distance
+                    trim_cache.distance_margin = prior_cache.distance_margin
+                    trim_cache.automatic_margin = prior_cache.automatic_margin
+                    trim_cache.suspect = prior_cache.suspect
+                    trim_cache.guard = prior_cache.guard
+            failures = []
             last_trimmed = None
             located_failure = None
             while candidates or repairs or drafts:
@@ -2540,10 +2605,14 @@ class DentalModelPipeline:
                     continue
                 if local_center is not None:
                     notices.append("The gingival margin was shortened locally to repair the cut edge.")
+                elif failures and attempt.gingival_margin_auto:
+                    notices.append("The automatic margin passed after retrying the previous successful cut.")
                 elif failures:
                     notices.append(
                         f"The model was built with a fixed {attempt.gingival_margin_mm:g} mm alternative."
                     )
+                elif settings.gingival_margin_auto and not attempt.gingival_margin_auto:
+                    notices.append(f"Used the previously validated {attempt.gingival_margin_mm:g} mm cut as the starting margin.")
                 if not protect_possible_tooth:
                     notices.append(
                         "The protective outline around the possible unmarked tooth could not be built. "
@@ -2564,6 +2633,17 @@ class DentalModelPipeline:
             if self.process_preview is not None:
                 result.margin_edit_settings = settings
                 result.margin_edit_recognition = recognition, missing_crowns, coverage_notices
+                fixed_fallback = trimmed.metadata.get("tooth_trim_fixed_fallback_mm")
+                result.margin_edit_attempt = SuccessfulCut(
+                    attempt.gingival_margin_auto and fixed_fallback is None,
+                    attempt.gingival_margin_mm if fixed_fallback is None else fixed_fallback,
+                    protect_possible_tooth,
+                    local_center.copy() if local_center is not None else None,
+                )
+                result.margin_edit_source = source
+                result.margin_edit_source_hash = hash(source)
+                result.margin_edit_prepared = cleaned, scan_orientation
+                result.margin_edit_cache = trim_cache
             result.review_required = bool(
                 failures or trimmed.metadata.get("automatic_trim_review_required")
                 or final.metadata.get("scan_openings_for_review")

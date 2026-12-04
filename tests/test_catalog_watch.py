@@ -83,6 +83,27 @@ def test_watch_queue_ignores_existing_stls_and_waits_for_stable_new_versions(tmp
     assert not queue.pending(inbox)
 
 
+def test_watch_destination_edits_preserve_jobs_and_skip_exports(tmp_path):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    queue = WatchQueue(tmp_path / "storage")
+    old = inbox / "finished"
+    queue.configure(inbox, ModelSettings(), old)
+    source = inbox / "new.stl"
+    source.write_bytes(b"scan")
+    (old / "export.stl").write_bytes(b"output")
+    previous = queue.detect(set(), inbox)
+    destination = inbox / "new exports"
+    queue.configure(inbox, ModelSettings(wall_thickness_mm=3), destination)
+    (destination / "another.stl").write_bytes(b"export")
+    reopened = WatchQueue(queue.storage)
+    root, settings, saved = reopened.configuration(with_destination=True)
+    assert root == inbox and saved == destination and settings["wall_thickness_mm"] == 3
+    current = reopened.detect(previous, root)
+    reopened.detect(current, root)
+    assert list(reopened.take(root)) == [str(source)]
+
+
 def test_watch_arrival_date_survives_an_unstable_copy_and_delayed_archiving(tmp_path, monkeypatch):
     inbox = tmp_path / "inbox"
     inbox.mkdir()

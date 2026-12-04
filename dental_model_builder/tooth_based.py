@@ -5,8 +5,9 @@ from hashlib import sha256
 from io import BytesIO
 import os
 from pathlib import Path
+from shutil import copyfileobj
 import subprocess
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 import numpy as np
 import pyvista as pv
@@ -21,7 +22,7 @@ from dental_model_builder.pipeline import (
 from dental_model_builder.tooth_gpu_batch import GpuWorkerUnavailable
 from experiments.aligned_silhouette_base import verify_protected_surface
 from experiments.approved_base_hollow import HollowOpeningError, build_hollow, verify_exported_opening
-from experiments.build_trimmed_scan_base import build_solid
+from experiments.build_trimmed_scan_base import prepare_solid_base
 from experiments.crown_cut_line_preview import face_front
 from experiments.dentalmodelseg_surface_margin import gingival_distance, transfer_labels, trim_surface
 from experiments.designed_base_preview import surface
@@ -51,20 +52,31 @@ def saved_prediction(scan, use_gpu, progress, *, face_limit=DEFAULT_TOOTH_FACE_L
         data = np.ascontiguousarray(array)
         key.update(str(data.shape).encode())
         key.update(data)
-    target = cache / f"{key.hexdigest()}.vtk"
-    if target.is_file():
+    # Older entries were moved from a private worker directory. Windows can
+    # retain that directory's ACL on a move, even when the cache is readable.
+    legacy = cache / f"{key.hexdigest()}.vtk"
+    target = cache / f"{key.hexdigest()}.shared.vtk"
+    read_error = None
+    for saved in (target, legacy):
+        if not saved.is_file():
+            continue
         try:
-            prediction = pv.read(target).triangulate()
+            with saved.open("rb") as stream:
+                if not stream.read(1):
+                    raise ValueError("Empty recognition file.")
+            prediction = pv.read(saved).triangulate()
             progress("Loading saved tooth recognition", 46)
             score = transfer_labels(scan, prediction)
         except (KeyError, OSError, ValueError, RuntimeError) as error:
-            if cache_only:
-                raise ModelBuildError("The saved tooth recognition could not be read. Turn off Reuse saved tooth recognition to try fresh recognition.") from error
-            raise
+            read_error = error
+            continue
         progress(f"Using saved tooth recognition ({prediction.n_cells:,} triangles)", 48)
         return prediction, score
 
     if cache_only:
+        if read_error is not None:
+            raise ModelBuildError(f"The saved tooth recognition could not be read ({read_error}). "
+                                  "Turn off Reuse saved tooth recognition to try fresh recognition.") from read_error
         raise ModelBuildError(
             "No saved tooth recognition matches the original scan and recognition settings. "
             "Turn off Reuse saved tooth recognition to run fresh recognition."
@@ -74,6 +86,8 @@ def saved_prediction(scan, use_gpu, progress, *, face_limit=DEFAULT_TOOTH_FACE_L
     cache.mkdir(parents=True, exist_ok=True)
 
     device = "cuda:0" if use_gpu else "cpu"
+    if read_error is not None:
+        progress("Saved tooth recognition is unreadable. Running fresh recognition.", 38)
     progress(f"Recognizing teeth on {'GPU' if use_gpu else 'CPU'}", 39)
     with TemporaryDirectory(dir=cache) as folder:
         proxy = surface(scan)
@@ -111,10 +125,20 @@ def saved_prediction(scan, use_gpu, progress, *, face_limit=DEFAULT_TOOTH_FACE_L
                 "\n".join((done.stderr or done.stdout).strip().splitlines()[-3:])
             )
             raise ModelBuildError(f"Tooth recognition failed on {device}.\n{detail}")
-        prediction = pv.read(candidate).triangulate()
-        # Only publish a result that can be used with this scan.
-        score = transfer_labels(scan, prediction)
-        candidate.replace(target)
+        try:
+            prediction = pv.read(candidate).triangulate()
+            score = transfer_labels(scan, prediction)
+        except (KeyError, OSError, ValueError, RuntimeError) as error:
+            raise ModelBuildError(f"Could not read the new tooth recognition from {device}: {error}") from error
+        # Create the published file in the cache itself to inherit its permissions.
+        with NamedTemporaryFile(dir=cache, suffix=".tmp", delete=False) as staging:
+            staging_path = Path(staging.name)
+        try:
+            with candidate.open("rb") as source, staging_path.open("wb") as output:
+                copyfileobj(source, output)
+            staging_path.replace(target)
+        finally:
+            staging_path.unlink(missing_ok=True)
         progress(f"Tooth recognition completed on {'GPU' if use_gpu else 'CPU'} ({proxy.n_cells:,} triangles)", 48)
         return prediction, score
 
@@ -239,6 +263,7 @@ class ToothTrimCache:
     alignment: tuple[np.ndarray, bool] | None = None
     distance: np.ndarray | None = None
     distance_margin: float = 0.0
+    automatic_margin: AutomaticTrim | None = None
     suspect: np.ndarray | None = None
     guard: np.ndarray | None = None
     crown_projection: tuple[np.ndarray, int] | None = None
@@ -266,7 +291,6 @@ def trim_by_teeth(
     prediction.scale([scale] * 3, inplace=True)
     suspect_vertices = None
     suspect = None
-    validation_score = score
     if missing_crowns is not None and protect_possible_tooth:
         if trim_cache.suspect is None:
             nearby = cKDTree(prediction.points[missing_crowns]).query(oriented.vertices, distance_upper_bound=0.55)[0]
@@ -275,7 +299,6 @@ def trim_by_teeth(
         # review marker rather than a recognized tooth label.
         suspect = trim_cache.suspect
         suspect_vertices = np.asarray(oriented.vertices)[suspect]
-        validation_score = np.where(suspect, 1.0, score)
     margin = settings.gingival_margin_mm if settings.gingival_margin_mm is not None else 5.0
 
     notices = []
@@ -293,18 +316,47 @@ def trim_by_teeth(
             center = trimesh.transform_points([oriented.centroid], rotation)[0]
             rotation = trimesh.transformations.rotation_matrix(np.radians(angle), axis, center) @ rotation
 
+    tooth_edits = settings.local_tooth_edits
+    if tooth_edits:
+        recognition_labels = prediction.point_data["DentalModelSegLabel"].copy()
+        score = score.copy()
+        aligned = trimesh.transform_points(oriented.vertices, rotation)
+        aligned_proxy = trimesh.transform_points(prediction.points, rotation)
+        for x, y, z, radius, is_tooth in tooth_edits:
+            patch = np.linalg.norm(aligned - (x, y, z), axis=1) <= radius
+            score[patch] = float(is_tooth)
+            if not is_tooth:
+                recognition_labels[np.linalg.norm(aligned_proxy - (x, y, z), axis=1) <= radius] = 33
+            if suspect is not None:
+                suspect = suspect & ~patch
+        prediction.point_data["DentalModelSegLabel"] = recognition_labels
+        suspect_vertices = np.asarray(oriented.vertices)[suspect] if suspect is not None else None
+    validation_score = np.where(suspect, 1.0, score) if suspect is not None else score
     preview_mesh = None
     if preview is not None:
         preview_mesh = prediction.transform(rotation, inplace=False)
         labels = np.asarray(prediction.point_data["DentalModelSegLabel"]).ravel()
-        publish_tooth_preview(preview, "Detected teeth", preview_mesh, (labels >= 1) & (labels <= 32),
-                              marked_color=(29, 149, 202), review=missing_crowns)
+        marked = (labels >= 1) & (labels <= 32)
+        review_marks = missing_crowns
+        if tooth_edits:
+            marked = marked.copy()
+            if missing_crowns is not None:
+                review_marks = missing_crowns.copy()
+            for x, y, z, radius, is_tooth in tooth_edits:
+                patch = np.linalg.norm(preview_mesh.points - (x, y, z), axis=1) <= radius
+                marked[patch] = is_tooth
+                if review_marks is not None:
+                    review_marks[patch] = False
+        publish_tooth_preview(preview, "Detected teeth", preview_mesh, marked,
+                              marked_color=(29, 149, 202), review=review_marks)
 
-    progress("Calculating the gingival margin", 56)
     horizon = 6.0 if settings.gingival_margin_auto else margin
     if trim_cache.distance is None or trim_cache.distance_margin < horizon:
+        progress("Calculating the gingival margin", 56)
         trim_cache.distance = gingival_distance(oriented, score, horizon)
         trim_cache.distance_margin = horizon
+    else:
+        progress("Reusing the gingival distance field", 56)
     # The previous, shorter searches saturated at their own search limit.
     distance = (trim_cache.distance if trim_cache.distance_margin == horizon
                 else np.minimum(trim_cache.distance, horizon + 3.0))
@@ -315,8 +367,10 @@ def trim_by_teeth(
         if trim_cache.guard is None:
             trim_cache.guard = gingival_distance(oriented, suspect.astype(np.float32), 1.25) - 1.25
         guard = trim_cache.guard
-    review = missing_crowns
-    review_required = missing_crowns is not None
+    review = review_marks if preview_mesh is not None else missing_crowns
+    review_required = missing_crowns is not None and (
+        not tooth_edits or suspect is None or np.any(suspect)
+    )
 
     def repair_field(field, threshold):
         nonlocal review
@@ -346,12 +400,17 @@ def trim_by_teeth(
     def checked_trim(field, threshold, callback):
         nonlocal distance, margin
         edits = getattr(settings, "local_margin_edits", ())
-        if edits:
+        strokes = settings.local_cut_strokes
+        if edits or strokes:
             points = trimesh.transform_points(oriented.vertices, rotation)
             displacement = np.zeros(len(points))
             for x, y, z, delta in edits:
                 radial = np.linalg.norm(points - (x, y, z), axis=1) / 6.0
                 displacement += delta * np.maximum(0, 1 - radial**2)**2
+            for stroke in strokes:
+                knots = np.asarray(stroke)
+                distances, index = cKDTree(knots[:, :3]).query(points)
+                displacement += knots[index, 3] * np.maximum(0, 1 - (distances / 5.)**2)**2
             displacement[validation_score >= 0.5] = 0
             field = field + np.clip(displacement, -3, 3)
         if guard is not None:
@@ -375,11 +434,13 @@ def trim_by_teeth(
         progress("Selecting local margins and checking the ends of the arch", 58)
         raw_distance = distance
         if orientation_known:
-            auto = automatic_trim(
-                trimesh.transform_points(oriented.vertices, analysis_rotation),
-                trimesh.transform_points(prediction.points, analysis_rotation),
-                labels, distance,
-            )
+            if trim_cache.automatic_margin is None:
+                trim_cache.automatic_margin = automatic_trim(
+                    trimesh.transform_points(oriented.vertices, analysis_rotation),
+                    trimesh.transform_points(prediction.points, analysis_rotation),
+                    labels, distance,
+                )
+            auto = trim_cache.automatic_margin
         else:
             auto = AutomaticTrim(
                 np.minimum(distance, 8.0) - 5, (labels < 1) | (labels > 32),
@@ -390,7 +451,7 @@ def trim_by_teeth(
             if not trim_cache.hard_review:
                 ids = cKDTree(oriented.vertices).query(prediction.points[auto.review_points])[1]
                 trim_cache.flagged_gum_vertices = trimesh.transform_points(oriented.vertices[np.unique(ids)], rotation)
-        distance, margin, review = auto.field, 0.0, auto.review_points.copy()
+        distance, margin, review = auto.field.copy(), 0.0, auto.review_points.copy()
         if missing_crowns is not None:
             review |= missing_crowns
             distance[score >= 0.5] = np.minimum(distance[score >= 0.5], -0.02)
@@ -408,6 +469,7 @@ def trim_by_teeth(
                 except ValueError:
                     continue
                 notices.append(f"A validated fixed {margin:g} mm cut was used after the Auto attempt.")
+                trimmed.metadata["tooth_trim_fixed_fallback_mm"] = margin
                 review_required = True
                 break
             else:
@@ -424,6 +486,8 @@ def trim_by_teeth(
         protected = np.vstack((protected, suspect_vertices))
     oriented.apply_transform(rotation)
     trimmed.apply_transform(rotation)
+    from .model_color import pack_crowns
+    trimmed.metadata["color_crown_cells"] = pack_crowns(oriented.vertices[score >= 0.5])
     molars = []
     # DentalModelSeg uses Universal numbering unless FDI is requested.
     for label in (3, 14, 19, 30):
@@ -449,16 +513,16 @@ def publish_tooth_preview(preview, name, proxy, marked, *, marked_color, outline
 
 
 def finish_tooth_model(trimmed, protected, settings, progress):
+    progress("Building flat base from the gingival outline", 70)
+    build = prepare_solid_base(trimmed, base_height=settings.base_height_mm,
+                               model_height=settings.model_height_mm, protected_surface=protected)
+
     def build_base(padding=0.0):
-        solid = build_solid(
-            trimmed, base_height=settings.base_height_mm, model_height=settings.model_height_mm,
-            footprint_padding=padding, protected_surface=protected,
-        )
+        solid = build(padding)
         if settings.model_type == "Hollow":
             verify_protected_surface(protected, solid)
         return solid
 
-    progress("Building flat base from the gingival outline", 70)
     solid = build_base()
     final = solid
     height_adjusted = solid.metadata.get("model_height_adjusted", False)
@@ -512,6 +576,15 @@ def finish_tooth_model(trimmed, protected, settings, progress):
     if settings.model_type == "Hollow":
         verify_exported_opening(final)
     verify_protected_surface(protected, final)
+    if "color_crown_cells" in trimmed.metadata:
+        final.metadata["color_crown_cells"] = trimmed.metadata["color_crown_cells"]
+    if len(protected):
+        # The lowest protected point in each 0.5 mm column remains available
+        # when an exported model is reopened from the batch or catalog.
+        cells, inverse = np.unique(np.floor(protected[:, :2] * 2).astype(int), axis=0, return_inverse=True)
+        lowest = np.full(len(cells), np.inf)
+        np.minimum.at(lowest, inverse, protected[:, 2])
+        final.metadata["engraving_tooth_columns"] = np.column_stack((cells, lowest)).tolist()
     if engraving_wall is not None:
         final.metadata["engraving_wall"] = engraving_wall
     if gingival_heights is not None:
