@@ -80,33 +80,40 @@ def connector_hinge(connector, transform):
     return trimesh.transform_points([pivot], transform)[0], direction / np.linalg.norm(direction)
 
 
-def engrave_connector(connector, text):
+def engrave_connector(connector, text, *, text_height=1.6, depth=.22, font="Arial", autofit=True, upper_half=True, base=None):
     """Engrave one solid half on a broad outer face away from the hinge."""
     from .engraving import engrave_name
 
     frame = connector_axes(connector)
-    halves = list(connector.split(only_watertight=False))
-    upper = max(halves, key=lambda half: half.center_mass[2])
+    halves = sorted(connector.split(only_watertight=False), key=lambda half: half.center_mass[2], reverse=True)
+    if len(halves) != 2:
+        raise ValueError("The articulator must have two separate halves.")
+    index = 0 if upper_half else 1
+    source_halves = (halves if base is None else
+                     sorted(base.split(only_watertight=False), key=lambda half: half.center_mass[2], reverse=True))
+    part = source_halves[index]
     normal = frame[:, 1]
-    centers = upper.triangles_center
+    centers = part.triangles_center
     errors = []
     for direction in (normal, -normal):
-        faces = (upper.face_normals @ direction > .95) & (centers[:, 2] > upper.center_mass[2])
+        exterior = (centers[:, 2] - part.center_mass[2]) * (1 if upper_half else -1)
+        faces = (part.face_normals @ direction > .95) & (exterior > 0)
         if not faces.any():
             continue
-        center = np.average(centers[faces], axis=0, weights=upper.area_faces[faces])
+        center = np.average(centers[faces], axis=0, weights=part.area_faces[faces])
         # The averaged height and width pick the patch center. Snap the depth
         # to its outermost near-parallel face so the cutter enters the wall.
         center += direction * (np.max(centers[faces] @ direction) - center @ direction)
         try:
             engraved = engrave_name(
-                upper, text, text_height=1.6, depth=.22, autofit=True, freehand=True,
+                part, text, text_height=text_height, depth=depth, font=font, autofit=autofit, freehand=True,
                 manual_placement=(center, direction, np.array([0., 0., 1.])),
             )
         except (ValueError, RuntimeError) as error:
             errors.append(str(error))
             continue
-        return trimesh.util.concatenate([engraved if half is upper else half for half in halves])
+        halves[index] = engraved
+        return trimesh.util.concatenate(halves)
     raise ValueError("The text did not fit an outer articulator wall." + (f" {errors[0]}" if errors else ""))
 
 

@@ -32,6 +32,7 @@ class ViewCube(QObject):
     def __init__(self, plotter, home):
         super().__init__(plotter.interactor)
         self.plotter = plotter
+        self.frame = np.eye(3)
         self.home = home
         self._viewport = plotter.interactor
         self._hover = None
@@ -74,7 +75,7 @@ class ViewCube(QObject):
             return
         w, h = max(1, round(_width * sx)), max(1, round(_height * sy))
         self._actor.SetPosition(width - w - round(_padding * sx), height - h - round(_padding * sy))
-        signature = tuple(self._camera.direction), tuple(self._camera.up), self._hover, w, h
+        signature = tuple(self._camera.direction), tuple(self._camera.up), self._hover, w, h, tuple(self.frame.ravel())
         if signature == self._signature:
             return
         self._signature = signature
@@ -94,8 +95,8 @@ class ViewCube(QObject):
         self._plane.SetPoint2(0, h, 0)
 
     def _projection(self):
-        outward = -np.asarray(self._camera.direction)
-        right = np.cross(self._camera.up, outward)
+        outward = -self.frame.T @ np.asarray(self._camera.direction)
+        right = np.cross(self.frame.T @ self._camera.up, outward)
         right /= max(np.linalg.norm(right), 1e-12)
         up = np.cross(outward, right)
         screen = np.column_stack((_vertices @ right, -_vertices @ up)) * 26 + [59, 52]
@@ -232,7 +233,7 @@ class ViewCube(QObject):
         focus = np.asarray(self._camera.focal_point)
         distance = max(1.0, float(np.linalg.norm(np.asarray(self._camera.position) - focus)))
         up = [0., 1., 0.] if abs(axis[2]) > 0.99 else [0., 0., 1.]
-        self.plotter.camera_position = [focus + distance * axis, focus, up]
+        self.plotter.camera_position = [focus + distance * (self.frame @ axis), focus, self.frame @ up]
         self.plotter.render()
 
     def _turn(self, degrees):
@@ -258,6 +259,6 @@ class ViewCube(QObject):
         elif axis is not None:
             axis = np.asarray(axis, dtype=float)
             # Repeating an aligned face, edge or corner selects its opposite.
-            if np.dot(-np.asarray(self._camera.direction), axis / np.linalg.norm(axis)) > 1.0 - 1e-6:
+            if np.dot(-np.asarray(self._camera.direction), self.frame @ axis / np.linalg.norm(axis)) > 1.0 - 1e-6:
                 axis = -axis
             self._look(axis)

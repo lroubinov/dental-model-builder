@@ -192,9 +192,13 @@ class Catalog:
             upper_id INTEGER NOT NULL, lower_id INTEGER NOT NULL, matrix TEXT NOT NULL,
             PRIMARY KEY (upper_id, lower_id)
         )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS jaw_pair_workspaces (
+            upper_id INTEGER NOT NULL, lower_id INTEGER NOT NULL, settings TEXT NOT NULL,
+            connector BLOB, connector_base BLOB, PRIMARY KEY (upper_id, lower_id)
+        )""")
         return db
 
-    def save_jaw_pair(self, upper_id, lower_id, matrix=None):
+    def save_jaw_pair(self, upper_id, lower_id, matrix=None, *, workspace=None):
         with closing(self._connect()) as db, db:
             jaws = dict(db.execute("SELECT id, jaw FROM models WHERE id IN (?, ?)", (upper_id, lower_id)))
             if jaws.get(upper_id) != "upper" or jaws.get(lower_id) != "lower":
@@ -204,6 +208,17 @@ class Catalog:
                 db.execute("""INSERT INTO jaw_pair_poses VALUES (?, ?, ?)
                     ON CONFLICT(upper_id, lower_id) DO UPDATE SET matrix=excluded.matrix""",
                            (upper_id, lower_id, json.dumps(matrix)))
+
+            if workspace is not None:
+                settings, connector, connector_base = workspace
+                db.execute("""INSERT OR REPLACE INTO jaw_pair_workspaces VALUES (?, ?, ?, ?, ?)""",
+                           (upper_id, lower_id, json.dumps(settings), connector, connector_base))
+
+    def jaw_pair_workspace(self, upper_id, lower_id):
+        with closing(self._connect()) as db:
+            row = db.execute("""SELECT settings, connector, connector_base FROM jaw_pair_workspaces
+                WHERE upper_id=? AND lower_id=?""", (upper_id, lower_id)).fetchone()
+        return (json.loads(row[0]), row[1], row[2]) if row else None
 
     def jaw_pair_pose(self, upper_id, lower_id):
         with closing(self._connect()) as db:
@@ -232,7 +247,7 @@ class Catalog:
                 JOIN models l ON l.id = lower_id AND l.jaw = 'lower'
                 ORDER BY jaw_pairs.rowid DESC""")]
 
-    def archive(self, item, stl, watch_root=None, *, verified=False):
+    def archive(self, item, stl, watch_root=None, *, verified=False, jaw_override=None):
         from io import BytesIO
         import lzma
 
@@ -260,6 +275,7 @@ class Catalog:
             if config and Path(source).is_relative_to(config[0]):
                 watch_root = config[0]
         patient, _, jaw, clinic = scan_details(source, watch_root)
+        jaw = jaw_override or jaw
         date = item.arrival_date
         if date is None and watch_root is not None:
             from .folder_watch import WatchQueue
@@ -287,6 +303,8 @@ class Catalog:
                 (source, patient, date, jaw, clinic, datetime.now().astimezone().isoformat(timespec="seconds"),
                  item.model_type, Path(stl).name, digest, len(raw), size))
             model_id = db.execute("SELECT id FROM models WHERE source=? AND digest=?", (source, digest)).fetchone()[0]
+            if jaw_override:
+                db.execute("UPDATE models SET jaw=? WHERE id=?", (jaw_override, model_id))
             if geometry := getattr(item, "engraving_geometry", None):
                 db.execute("""INSERT INTO model_engraving (model_id, geometry) VALUES (?, ?)
                     ON CONFLICT(model_id) DO UPDATE SET geometry=excluded.geometry""",
@@ -306,6 +324,7 @@ class Catalog:
             db.execute("DELETE FROM model_engraving WHERE model_id=?", (model["id"],))
             db.execute("DELETE FROM jaw_pairs WHERE upper_id=? OR lower_id=?", (model["id"], model["id"]))
             db.execute("DELETE FROM jaw_pair_poses WHERE upper_id=? OR lower_id=?", (model["id"], model["id"]))
+            db.execute("DELETE FROM jaw_pair_workspaces WHERE upper_id=? OR lower_id=?", (model["id"], model["id"]))
             db.commit()
             # A concurrent archive may have registered the same STL since commit.
             db.execute("BEGIN IMMEDIATE")

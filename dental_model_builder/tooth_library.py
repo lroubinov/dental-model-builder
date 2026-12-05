@@ -91,6 +91,15 @@ def attach_crown(base, crown):
     return result
 
 
+def attach_repositioned_crown(gum, crown, index):
+    """Keep the edited crown at its original position in the layer list."""
+    result = attach_crown(gum, crown)
+    for key in ("attached_crowns", "crown_overlaps"):
+        layers = result.metadata[key]
+        layers.insert(index, layers.pop())
+    return result
+
+
 def stored_crown(payload):
     return trimesh.load_mesh(BytesIO(zlib.decompress(b64decode(payload))), file_type="stl")
 
