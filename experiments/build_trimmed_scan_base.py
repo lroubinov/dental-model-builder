@@ -10,7 +10,7 @@ from scipy.ndimage import gaussian_filter1d
 from scipy.optimize import isotonic_regression
 from scipy.spatial import cKDTree
 from shapely import buffer, distance, get_parts, intersects_xy, linestrings, make_valid, points, union_all
-from shapely.geometry import Point, Polygon
+from shapely.geometry import LineString, Point, Polygon
 import trimesh
 
 from dental_model_builder.pipeline import _boundary_edges, _boundary_loops, _refine_wall_height, _sample_wall_outline
@@ -359,7 +359,14 @@ def prepare_solid_base(
         xy = np.asarray(outline.exterior.coords[:-1])
         setback, nearest = rim_index.query(xy)
         heights = z_rim[nearest] - np.maximum(1.30, 1.2 * setback)
-        heights = 0.15 * np.roll(heights, 1) + 0.7 * heights + 0.15 * np.roll(heights, -1)
+        arc = np.r_[0., np.cumsum(np.linalg.norm(np.roll(xy, -1, axis=0) - xy, axis=1))]
+        count = max(12, int(np.ceil(arc[-1] / 0.25)))
+        step = arc[-1] / count
+        samples = step * np.arange(count)
+        sampled = np.interp(samples, arc, np.r_[heights, heights[0]])
+        smooth = gaussian_filter1d(sampled, 0.9 / step, mode="wrap")
+        smoothed_heights = np.interp(arc[:-1], np.r_[samples, arc[-1]], np.r_[smooth, smooth[0]])
+        heights += np.clip(smoothed_heights - heights, -0.75, 0.65)
         return xy, nearest, setback, heights
 
     outer_xy, nearest, setback, shoulder_z = transition(footprint)
@@ -415,8 +422,10 @@ def _build_solid_from_outline(
     vertices = np.vstack((scan.vertices, np.c_[outer_xy, shoulder_z],
                           np.c_[outer_xy, np.full(len(outer_xy), bottom_z)]))
     vertices, wall_faces = _refine_wall_height(vertices, wall(shoulder, floor))
+    transition_faces = cap(annulus, [shoulder, rim], [outer_xy, rim_xy])
+    vertices, transition_faces = round_gingival_join(vertices, transition_faces, rim, shoulder)
     generated = np.vstack((
-        *hole_faces, cap(annulus, [shoulder, rim], [outer_xy, rim_xy]),
+        *hole_faces, transition_faces,
         wall_faces, cap(footprint, [floor], [outer_xy]),
     ))
     vertices, faces = join_generated_faces(vertices, scan.faces, generated)
@@ -433,6 +442,40 @@ def _build_solid_from_outline(
     result.metadata["engraving_wall"] = np.c_[outer_xy, shoulder_z]
     result.metadata["engraving_gingival_heights"] = gingival_z
     return result
+
+
+def round_gingival_join(vertices, faces, rim, shoulder):
+    """Blend the generated collar down from the scan, with both seams fixed."""
+    from dental_model_builder.printable_edit import subdivide_smoothing_patch
+
+    surface = trimesh.Trimesh(vertices, faces, process=False)
+    refined, _ = subdivide_smoothing_patch(surface, np.ones(len(faces), dtype=bool))
+    coords = np.asarray(refined.vertices).copy()
+    start = len(vertices)
+    interior = points(coords[start:, :2])
+    inner_xy, outer_xy = vertices[rim, :2], vertices[shoulder, :2]
+    inner = distance(interior, LineString(np.vstack((inner_xy, inner_xy[0]))))
+    outer = distance(interior, LineString(np.vstack((outer_xy, outer_xy[0]))))
+    width = inner + outer
+    section = inner / np.maximum(width, 1e-8)
+    # Give the collar an earlier descent at the gum edge. Moving in Z only
+    # preserves the annular triangulation and the prescribed footprint.
+    offset = np.minimum(0.60, 0.32 * width) * (6 * section * (1 - section)**2)
+    original = coords[start:, 2].copy()
+    coords[start:, 2] -= offset
+    faces = np.asarray(refined.faces)
+    edges = refined.edges_unique
+    a, b = np.vstack((edges, edges[:, ::-1])).T
+    keep = a >= start
+    a, b = a[keep] - start, b[keep]
+    weights = 1.0 / np.maximum(np.linalg.norm(coords[a + start, :2] - coords[b, :2], axis=1), 0.08)
+    sums = np.bincount(a, weights, minlength=len(interior))
+    # Relax the generated interior along the collar. Both boundary curves
+    # stay pinned and the collar remains a graph over the original footprint.
+    for _ in range(4):
+        averages = np.bincount(a, weights * coords[b, 2], minlength=len(interior)) / np.maximum(sums, 1e-8)
+        coords[start:, 2] = np.clip(0.7 * coords[start:, 2] + 0.3 * averages, original - 0.85, original)
+    return coords, faces
 
 
 def main():

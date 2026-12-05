@@ -170,6 +170,46 @@ def test_batch_restores_validated_automatic_approval(monkeypatch, tmp_path):
     assert restored.approved and restored.auto_approved and not restored.review
 
 
+def test_standing_option_uses_saved_watch_settings_and_flags_unattachable_models(monkeypatch, tmp_path):
+    from shapely.geometry import Polygon
+    from dental_model_builder.folder_watch import WatchQueue
+    from dental_model_builder.pipeline import MeshReport, PipelineResult
+    import numpy as np
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    output = tmp_path / "exports"
+    output.mkdir()
+    queue = WatchQueue(tmp_path / "app")
+    queue.configure(inbox, ModelSettings(standing_print=True, standing_tilt_deg=30.), output)
+    root, persisted, destination = queue.configuration(with_destination=True)
+    settings = ModelSettings(**persisted)
+    assert settings.standing_print and settings.standing_tilt_deg == 30.
+    footprint = Polygon([(-15, -2), (-8, -2), (-8, 19), (8, 19), (8, -2), (15, -2), (15, 28), (-15, 28)])
+    arch = trimesh.creation.extrude_polygon(footprint, 10, engine="earcut")
+    box = trimesh.creation.box([30, 30, 10])
+    sources = [inbox / "arch.stl", inbox / "box.stl"]
+    for source in sources:
+        source.touch()
+    meshes = dict(zip(sources, (arch, box), strict=True))
+    monkeypatch.setattr(batch.DentalModelPipeline, "load", lambda _, path: meshes[path])
+
+    def finish(_, mesh, _settings):
+        mesh.metadata.update(model_type="Full Base", engraving_rear_rotation=-np.eye(2))
+        return PipelineResult(stages={"Printable model": mesh}, report=MeshReport.from_mesh(mesh))
+
+    monkeypatch.setattr(batch.DentalModelPipeline, "run", finish)
+    run = batch.prepare_batch(sources, destination, settings, lambda *_: None, watch_root=root, staging_root=tmp_path)
+    items = {Path(item.source).stem: item for item in run.items}
+    ready = items["arch"]
+    assert ready.artifact.endswith("_upright.stl") and ready.model_type == "Standing Full Base" and not ready.review
+    upright = trimesh.load_mesh(run.folder / ready.artifact)
+    assert upright.is_volume and upright.bounds[0, 2] == pytest.approx(0.)
+    fallback = items["box"]
+    assert fallback.review and fallback.error is None and fallback.artifact.endswith("_solid.stl")
+    assert any("Standing base needs review" in note for note in fallback.notes)
+
+
 @pytest.mark.parametrize("depth,success", [(0.3, True), (100.0, False)])
 def test_batch_export_requires_requested_letters_in_stl(monkeypatch, tmp_path, depth, success):
     from PySide6.QtGui import QGuiApplication

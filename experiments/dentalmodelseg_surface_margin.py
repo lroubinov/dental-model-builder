@@ -73,18 +73,30 @@ def retained_regions(scan, distance, margin):
     return sorted(np.unique(regions[keep], return_counts=True)[1], reverse=True)
 
 
+class DisconnectedTrimError(ValueError):
+    pass
+
+
 def trim_surface(scan, prediction, score, distance, margin, *, preview_outline=None, crown_projection=None):
     poly = surface(scan)
     poly.point_data["Surface distance"] = distance
     clipped = poly.clip_scalar(scalars="Surface distance", value=margin, invert=True).triangulate()
     mesh = trimesh.Trimesh(clipped.points, clipped.faces.reshape(-1, 4)[:, 1:], process=True, validate=True)
-    if mesh.is_empty or mesh.body_count != 1:
-        raise ValueError("The surface trim did not leave one connected scan.")
+    if mesh.is_empty:
+        raise DisconnectedTrimError("The trim removed the whole scan.")
+    removed_islands = 0
+    if mesh.body_count != 1:
+        parts = sorted(mesh.split(only_watertight=False, repair=False), key=lambda item: item.area, reverse=True)
+        detached_area = sum(part.area for part in parts[1:])
+        if detached_area > min(35.0, 0.07 * parts[0].area):
+            raise DisconnectedTrimError(
+                f"The trim left {len(parts)} components with {detached_area:.1f} mm² separated from the main scan."
+            )
+        mesh, removed_islands = parts[0], len(parts) - 1
     payload = mesh.export(file_type="stl")
     checked = trimesh.load_mesh(BytesIO(payload), file_type="stl")
     if checked.body_count != 1 or not checked.is_winding_consistent:
         raise ValueError("The trimmed STL did not preserve connectivity and winding.")
-    verify_protected_surface(np.asarray(scan.vertices)[score >= 0.5], checked)
     if crown_projection is None:
         labels = np.asarray(prediction.point_data["DentalModelSegLabel"]).reshape(-1)
         tooth = (labels >= 1) & (labels <= 32)
@@ -92,7 +104,15 @@ def trim_surface(scan, prediction, score, distance, margin, *, preview_outline=N
         tooth_count = int(np.unique(labels[tooth]).size)
     else:
         original_surface, tooth_count = crown_projection
-    verify_protected_surface(original_surface, checked)
+    try:
+        verify_protected_surface(np.asarray(scan.vertices)[score >= 0.5], checked)
+        verify_protected_surface(original_surface, checked)
+    except ValueError as error:
+        if removed_islands:
+            raise DisconnectedTrimError("The trim separated a protected tooth region from the main scan.") from error
+        raise
+    if removed_islands:
+        checked.metadata["trim_removed_islands"] = removed_islands
     if preview_outline is not None:
         preview_outline(poly.contour([margin], scalars="Surface distance"))
     return checked, payload, original_surface, tooth_count

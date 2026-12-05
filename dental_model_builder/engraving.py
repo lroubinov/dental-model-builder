@@ -15,7 +15,10 @@ def engraving_geometry(mesh):
         key: np.asarray(value).tolist()
         for key in ("engraving_wall", "engraving_cut_height", "engraving_rear_rotation",
                     "engraving_molar_targets", "engraving_gingival_heights", "engraving_tooth_columns", "engraved_name",
-                    "engraved_height_mm", "engraving_has_backing", "color_crown_cells", "attached_crowns", "crown_overlaps")
+                    "engraved_height_mm", "engraving_has_backing", "color_crown_cells", "color_restored_crown_points",
+                    "hollow_effective_wall_thickness_mm",
+                    "attached_crowns", "crown_overlaps",
+                    "standing_print_options", "standing_foot_area_mm2", "standing_center_clearance_mm")
         if (value := mesh.metadata.get(key)) is not None
     }
 
@@ -965,7 +968,7 @@ def automatic_engraving_plan(mesh, text, *, hollow, protected_surface=None, **op
 
 def engraving_contact_patch(mesh, plan):
     """Extract the original surface inside the exact Boolean cutters used on Apply."""
-    from experiments.widened_base_example import as_manifold
+    from .manifold_mesh import as_manifold
 
     original = as_manifold(mesh).as_original()
     patches = []
@@ -989,7 +992,7 @@ class EngravingVolumeError(ValueError):
 def _separate_touching_edges(solid, mesh):
     """Resolve isolated contacts at STL precision, retaining one closed solid."""
     from manifold3d import Manifold, OpType
-    from experiments.widened_base_example import as_manifold
+    from .manifold_mesh import as_manifold
 
     counts = np.bincount(mesh.edges_unique_inverse)
     edges = mesh.edges_unique[counts > 2]

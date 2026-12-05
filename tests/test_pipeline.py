@@ -11,6 +11,22 @@ from shapely.geometry import Point, Polygon
 from dental_model_builder.pipeline import DentalModelPipeline, MeshReport, ModelBuildError, ModelSettings, _boundary_edges
 
 
+def test_surface_trim_removes_detached_scrap_but_keeps_protected_regions():
+    from experiments.dentalmodelseg_surface_margin import DisconnectedTrimError, trim_surface
+
+    main = trimesh.creation.box([10, 10, 5])
+    island = trimesh.creation.box([0.5, 0.5, 0.5]).apply_translation([12, 0, 0])
+    scan = trimesh.util.concatenate((main, island))
+    score = np.zeros(len(scan.vertices))
+    score[0] = 1
+    projection = (main.vertices[[0]], 1)
+    checked, *_ = trim_surface(scan, None, score, np.zeros_like(score), 1, crown_projection=projection)
+    assert checked.body_count == 1 and checked.metadata["trim_removed_islands"] == 1
+    score[-1] = 1
+    with pytest.raises(DisconnectedTrimError, match="protected tooth"):
+        trim_surface(scan, None, score, np.zeros_like(score), 1, crown_projection=projection)
+
+
 def test_concave_horseshoe_base_does_not_bridge_the_center():
     outline = np.asarray(
         [[0, 0], [8, 0], [8, 8], [6, 8], [6, 3], [2, 3], [2, 8], [0, 8]],
@@ -74,6 +90,17 @@ def test_wall_outline_bridges_small_flutes_without_filling_the_arch():
     assert wall.covers(Point(9.9, 3.3))
     assert not wall.covers(Point(5, 5))
     assert border.buffer(0.68).covers(wall)
+
+
+def test_gingival_collar_eases_below_the_seam_without_moving_either_outline():
+    from experiments.build_trimmed_scan_base import round_gingival_join
+
+    vertices = np.array([[0., 0., 0.], [0., 4., 0.], [3., 0., 0.], [3., 4., 0.]])
+    points, faces = round_gingival_join(vertices, np.array([[0, 2, 1], [1, 2, 3]]), [0, 1], [2, 3])
+    np.testing.assert_array_equal(points[:4], vertices)
+    assert len(faces) > 2
+    assert points[4:, 2].min() < -0.20
+    assert points[4:, 2].max() < 0.
 
 
 def test_tall_tooth_based_wall_is_editable_without_reaching_hollow_rim():

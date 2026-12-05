@@ -1,7 +1,7 @@
 """Build a printable model from a DentalModelSeg gingival-margin cut."""
 
-from dataclasses import dataclass
-from hashlib import sha256
+from dataclasses import dataclass, field
+from hashlib import blake2b, sha256
 from io import BytesIO
 import os
 from pathlib import Path
@@ -24,7 +24,7 @@ from experiments.aligned_silhouette_base import verify_protected_surface
 from experiments.approved_base_hollow import HollowOpeningError, build_hollow, verify_exported_opening
 from experiments.build_trimmed_scan_base import prepare_solid_base
 from experiments.crown_cut_line_preview import face_front
-from experiments.dentalmodelseg_surface_margin import gingival_distance, transfer_labels, trim_surface
+from experiments.dentalmodelseg_surface_margin import DisconnectedTrimError, gingival_distance, transfer_labels, trim_surface
 from experiments.designed_base_preview import surface
 from experiments.level_upper_jaw_example import partial_rotation
 
@@ -270,6 +270,7 @@ class ToothTrimCache:
     hard_review: bool = False
     flagged_gum_vertices: np.ndarray | None = None
     supported_crowns: int = 0
+    disconnected_fields: dict[tuple, str] = field(default_factory=dict)
 
 
 def trim_by_teeth(
@@ -416,10 +417,19 @@ def trim_by_teeth(
         if guard is not None:
             field, threshold = np.minimum(field - threshold, guard), 0.0
         distance, margin = field, threshold
-        result = trim_surface(
-            oriented, prediction, validation_score, field, threshold, preview_outline=callback,
-            crown_projection=trim_cache.crown_projection,
-        )
+        digest = blake2b(np.ascontiguousarray(field), digest_size=16)
+        digest.update(np.ascontiguousarray(validation_score >= 0.5))
+        key = (threshold, digest.digest())
+        if previous_failure := trim_cache.disconnected_fields.get(key):
+            raise DisconnectedTrimError(previous_failure)
+        try:
+            result = trim_surface(
+                oriented, prediction, validation_score, field, threshold, preview_outline=callback,
+                crown_projection=trim_cache.crown_projection,
+            )
+        except DisconnectedTrimError as error:
+            trim_cache.disconnected_fields[key] = str(error)
+            raise
         trim_cache.crown_projection = result[2], result[3]
         return result
 
@@ -480,6 +490,8 @@ def trim_by_teeth(
     else:
         trimmed, _, protected, _ = checked_trim(repair_field(distance, margin), margin, callback)
 
+    if removed_islands := trimmed.metadata.get("trim_removed_islands"):
+        notices.append(f"Removed {removed_islands} small detached scan islands and verified the protected teeth.")
     if review_required:
         trimmed.metadata["automatic_trim_review_required"] = True
     if suspect_vertices is not None:
@@ -502,6 +514,10 @@ def trim_by_teeth(
 
 
 def publish_tooth_preview(preview, name, proxy, marked, *, marked_color, outline=None, review=None):
+    preview(name, tooth_preview_surface(proxy, marked, marked_color=marked_color, review=review), outline)
+
+
+def tooth_preview_surface(proxy, marked, *, marked_color, review=None):
     display = proxy.copy()
     triangles = display.faces.reshape(-1, 4)[:, 1:]
     colors = np.full((len(triangles), 3), (210, 205, 191), dtype=np.uint8)
@@ -509,7 +525,7 @@ def publish_tooth_preview(preview, name, proxy, marked, *, marked_color, outline
     if review is not None:
         colors[review[triangles].sum(axis=1) >= 2] = (171, 80, 200)
     display.cell_data["Process colors"] = colors
-    preview(name, display, outline)
+    return display
 
 
 def finish_tooth_model(trimmed, protected, settings, progress):
@@ -575,6 +591,7 @@ def finish_tooth_model(trimmed, protected, settings, progress):
         raise ModelBuildError("The printable STL failed closure validation.")
     if settings.model_type == "Hollow":
         verify_exported_opening(final)
+        final.metadata["hollow_effective_wall_thickness_mm"] = wall
     verify_protected_surface(protected, final)
     if "color_crown_cells" in trimmed.metadata:
         final.metadata["color_crown_cells"] = trimmed.metadata["color_crown_cells"]
@@ -603,3 +620,6 @@ def finish_tooth_model(trimmed, protected, settings, progress):
             f"Built at {final.extents[2]:.2f} mm, the minimum height that fits the flat base."
         )
     return final, notices
+from hashlib import blake2b
+from dataclasses import dataclass, field
+from hashlib import blake2b

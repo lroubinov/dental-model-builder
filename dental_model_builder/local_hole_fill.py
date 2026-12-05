@@ -54,13 +54,15 @@ def stitch_patch(points, kept, replaced, patch):
     )
 
 
-def remesh_opening(mesh, rings, flat=False):
+def remesh_opening(mesh, rings, flat=False, *, boundary=None):
     from meshlib import mrmeshpy as mr, mrmeshnumpy as mn
     from .printable_edit import CutClosureError, reopen_junction_corners
 
     original = mesh
     selected = {tuple(sorted((a, b))) for ring in rings for a, b in zip(ring, np.roll(ring, -1))}
-    other_edges = set(map(tuple, _boundary_edges(mesh))) - selected
+    if boundary is None:
+        boundary = _boundary_edges(mesh)
+    other_edges = set(map(tuple, boundary)) - selected
     rim, counts = np.unique(np.concatenate(rings), return_counts=True)
     if (counts > 1).any():
         try:
@@ -128,9 +130,12 @@ def remesh_opening(mesh, rings, flat=False):
     kept = np.ones(len(faces), dtype=bool)
     kept[deleted_ids] = False
     result = stitch_patch(points, faces[kept], faces[deleted_ids], added)
-    if result is None or not result.is_winding_consistent or np.any(np.bincount(result.edges_unique_inverse) > 2):
+    if result is None or not result.is_winding_consistent:
         return None
-    boundary = _boundary_edges(result)
+    counts = np.bincount(result.edges_unique_inverse)
+    if np.any(counts > 2):
+        return None
+    boundary = result.edges_unique[counts == 1]
     if len(boundary) != len(other_edges):
         return None
     if other_edges:

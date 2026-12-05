@@ -113,7 +113,7 @@ def crosses_at_shared_vertex(first, second, shared):
 closure_preview = ContextVar("closure_preview", default=None)
 
 
-def patch_intersects_retained(vertices, patch, nearby, locator, *, self_check=False):
+def patch_intersects_retained(vertices, patch, nearby, locator, *, self_check=False, contact_ids=None):
     """Test the lifted triangles in 3D and allow only their shared rim contacts."""
     if not len(nearby):
         return False
@@ -122,11 +122,17 @@ def patch_intersects_retained(vertices, patch, nearby, locator, *, self_check=Fa
     other_triangles = vertices[nearby]
     other_min = other_triangles.min(axis=1)
     other_max = other_triangles.max(axis=1)
+    found_contact = False
+
     def collision(other_triangle):
+        nonlocal found_contact
+        found_contact = True
+        if contact_ids is not None:
+            contact_ids.extend(np.r_[face, other])
         preview = closure_preview.get()
         if not self_check and preview is not None and not preview:
             preview.update(patch=vertices[patch].copy(), contact=other_triangle.copy())
-        return True
+        return contact_ids is None
 
     for face_index, face in enumerate(patch):
         triangle = vertices[face]
@@ -163,12 +169,16 @@ def patch_intersects_retained(vertices, patch, nearby, locator, *, self_check=Fa
                 if overlap.is_empty:
                     continue
                 if len(shared) == 0 or len(shared) == 3:
-                    return collision(other_triangle)
+                    if collision(other_triangle):
+                        return True
+                    continue
                 contact = Point(shared[0, axes]) if len(shared) == 1 else LineString(shared[:, axes])
                 if not contact.buffer(tolerance).covers(overlap):
-                    return collision(other_triangle)
+                    if collision(other_triangle):
+                        return True
             elif len(shared) == 0 or len(shared) == 3:
-                return collision(other_triangle)
+                if collision(other_triangle):
+                    return True
             elif len(shared) == 1:
                 # Noncoplanar triangles sharing an entire edge can only
                 # intersect along that edge. A shared vertex needs testing
@@ -178,8 +188,9 @@ def patch_intersects_retained(vertices, patch, nearby, locator, *, self_check=Fa
                 contact_tolerance = min(2e-5, max(1e-5, 4 * spacing))
                 if (np.any(np.linalg.norm(endpoints - shared[0], axis=1) > contact_tolerance)
                         and crosses_at_shared_vertex(triangle, other_triangle, shared[0])):
-                    return collision(other_triangle)
-    return False
+                    if collision(other_triangle):
+                        return True
+    return found_contact
 
 
 def patch_locator(mesh):
@@ -495,9 +506,146 @@ def delete_printable_faces(mesh, selected):
     return candidate
 
 
-def find_printable_holes(mesh):
+def disconnected_face_ids(mesh, *, face_adjacency=None):
+    """Find every edge-connected component except the largest by surface area."""
+    adjacency = mesh.face_adjacency if face_adjacency is None else face_adjacency
+    groups = trimesh.graph.connected_components(adjacency, nodes=np.arange(len(mesh.faces)), min_len=1)
+    if len(groups) < 2:
+        return np.empty(0, dtype=np.int64), 0
+    areas = mesh.area_faces
+    main = max(range(len(groups)), key=lambda index: areas[groups[index]].sum())
+    return np.concatenate([group for index, group in enumerate(groups) if index != main]), len(groups) - 1
+
+
+def remove_printable_islands(mesh):
+    ids, count = disconnected_face_ids(mesh)
+    if not count:
+        return mesh
+    cleaned = delete_printable_faces(mesh, ids)
+    if cleaned.metadata.get("model_type") is None and not cleaned.metadata.get("printable_open_draft"):
+        from experiments.approved_base_hollow import HollowOpeningError
+
+        try:
+            verify_exported_opening(cleaned)
+        except HollowOpeningError:
+            cleaned.metadata["model_type"] = "Full Base"
+        else:
+            cleaned.metadata["model_type"] = "Hollow"
+    cleaned.metadata["removed_islands"] = count
+    return cleaned
+
+
+def carry_printable_edits(original, edited, rebuilt):
+    """Apply the material added/removed by manual edits to a new automatic cut."""
+    from .catalog import validate_final_mesh
+    from .manifold_mesh import as_manifold
+
+    if edited.metadata.get("printable_open_draft"):
+        raise ValueError("The edited model has open edges. Close them before rebuilding its cut.")
+    model_type = rebuilt.metadata.get("model_type")
+    if str(edited.metadata.get("model_type")).startswith("Standing "):
+        raise ValueError("A standing model uses a different orientation. Its current geometry was kept.")
+    spacing = np.spacing(np.float32(max(np.abs(mesh.bounds).max() for mesh in (original, edited, rebuilt))))
+    tolerance = max(5e-7, 2 * float(spacing))
+    old, changed, new = (as_manifold(mesh).set_tolerance(tolerance) for mesh in (original, edited, rebuilt))
+    removed, added = old - changed, changed - old
+    result = (new - removed) + added
+    raw = result.set_tolerance(tolerance).to_mesh64()
+    if not len(raw.tri_verts):
+        raise ValueError("The saved edits cannot be joined to the new cut.")
+    candidate = trimesh.Trimesh(raw.vert_properties[:, :3], raw.tri_verts, process=False)
+    candidate = printable_edit_at_stl_precision(candidate, closed=True)
+    validate_final_mesh(candidate, model_type)
+    candidate.metadata.update(rebuilt.metadata)
+    for key in ("attached_crowns", "crown_overlaps", "color_restored_crown_points",
+                "engraved_name", "engraved_height_mm", "engraving_has_backing"):
+        if key in edited.metadata:
+            candidate.metadata[key] = edited.metadata[key]
+        elif key in original.metadata:
+            candidate.metadata.pop(key, None)
+    return candidate
+
+
+def edit_scan_surface(mesh, selected, *, smoothed_vertices=None, fixed_vertices=None, checked_live=False):
+    """Edit a raw scan locally while keeping its existing open rim in place."""
+    vertices, faces = np.asarray(mesh.vertices), np.asarray(mesh.faces)
+    rim = None
+    if smoothed_vertices is not None and fixed_vertices is not None:
+        fixed = np.asarray(fixed_vertices, dtype=bool)
+        if fixed.shape != (len(vertices),):
+            raise ModelBuildError("The scan boundary changed. Reopen the brush and try again.")
+    else:
+        rim = _boundary_edges(mesh)
+        fixed = np.zeros(len(vertices), dtype=bool)
+        fixed[rim] = True
+    marked = np.zeros(len(faces), dtype=bool)
+    marked[selected] = True
+    if smoothed_vertices is not None:
+        points = np.asarray(smoothed_vertices).copy()
+        points[fixed] = vertices[fixed]
+        changed = np.any(points != vertices, axis=1)
+        if not changed.any():
+            raise ModelBuildError("The scan brush did not move any editable points.")
+        candidate = trimesh.Trimesh(points, faces, process=False)
+        if not checked_live:
+            candidate, _ = validate_added_volume(mesh, candidate, changed[faces].any(axis=1))
+    else:
+        marked = remove_pinched_selection(mesh, close_brush_gaps(mesh, marked, fixed))
+        if not marked.any() or marked.all() or fixed[faces[marked]].any():
+            raise ModelBuildError("Select the bracket and its attachment inside the scan rim.")
+        candidate = recessed_surface_patch(mesh, marked)
+        if candidate is None:
+            raise ModelBuildError("The bracket area could not be flattened without crossing the surrounding scan.")
+    # A sculpt stroke changes coordinates only. Connectivity, winding and
+    # boundary edge IDs are unchanged when its triangle array is unchanged.
+    same_topology = np.array_equal(candidate.faces, faces)
+    if (not np.array_equal(candidate.vertices[fixed.nonzero()[0]], vertices[fixed])
+            or (not same_topology and (not np.array_equal(_boundary_edges(candidate), rim)
+                or candidate.body_count != mesh.body_count
+                or (mesh.is_winding_consistent and not candidate.is_winding_consistent)))):
+        raise ModelBuildError("The local repair would change the scan rim or connectivity.")
+    candidate.metadata.update(mesh.metadata)
+    return candidate
+
+
+def delete_and_fill_scan(mesh, selected):
+    """Replace the selected patch while preserving every pre-existing opening."""
+    marked = np.zeros(len(mesh.faces), dtype=bool)
+    marked[selected] = True
+    boundary = _boundary_edges(mesh)
+    if not marked.any() or marked.all() or np.isin(mesh.faces[marked], boundary).any():
+        raise ModelBuildError("Delete & fill must stay inside the scan rim. Use Delete only to trim an open edge.")
+
+    retained = trimesh.Trimesh(mesh.vertices, mesh.faces[~marked], metadata=mesh.metadata.copy(), process=False)
+    retained_boundary = _boundary_edges(retained)
+    loops, junction_edges = find_printable_holes(retained, edges=retained_boundary)
+    groups = [(ring,) for ring in loops]
+    if junction_edges:
+        groups.extend(find_touching_holes(retained))
+    existing = set(map(tuple, boundary))
+    created = set(map(tuple, retained_boundary)) - existing
+    selected_groups = [group for group in groups if _opening_edges(group) <= created]
+    fill_edges = set().union(*(_opening_edges(group) for group in selected_groups))
+    if not fill_edges or fill_edges != created:
+        raise ModelBuildError("The selection did not create a separate opening that can be filled.")
+    result = fill_selected_openings(retained, selected_groups)
+    remaining = _boundary_edges(result)
+    if len(remaining) != len(boundary):
+        raise ModelBuildError("The fill would change an existing opening in the scan.")
+    if len(remaining):
+        rim_ids = np.unique(boundary)
+        distances, ids = cKDTree(mesh.vertices[rim_ids].astype(np.float32)).query(result.vertices[remaining])
+        if distances.max() > 4e-6 or set(map(tuple, np.sort(rim_ids[ids], axis=1))) != existing:
+            raise ModelBuildError("The fill would change an existing opening in the scan.")
+    if result.body_count != mesh.body_count:
+        raise ModelBuildError("The selection would disconnect part of the scan.")
+    return result
+
+
+def find_printable_holes(mesh, *, edges=None):
     """Return unambiguous open-edge loops and the count of remaining open edges."""
-    edges = _boundary_edges(mesh)
+    if edges is None:
+        edges = _boundary_edges(mesh)
     degrees = np.bincount(edges.ravel(), minlength=len(mesh.vertices))
     loops = [ring for ring in _boundary_loops(mesh, edges=edges) if np.all(degrees[ring] == 2)]
     return loops, len(edges) - sum(map(len, loops))
@@ -645,18 +793,75 @@ def repair_rim_band(mesh, rings, expected, *, hollow, flat):
     raise CutClosureError("The local cut boundary could not be rebuilt within 0.45 mm.")
 
 
+def _opening_edges(rings):
+    return {tuple(sorted((a, b))) for ring in rings for a, b in zip(ring, np.roll(ring, -1))}
+
+
+def discard_selected_cut_scraps(mesh, groups):
+    """Discard tiny loose sheets whose entire boundary was selected for repair."""
+    if not any(len(group) > 1 for group in groups):
+        return mesh, groups
+    selected = _opening_edges([ring for group in groups for ring in group])
+    labels = trimesh.graph.connected_component_labels(mesh.face_adjacency, node_count=len(mesh.faces))
+    sizes = np.bincount(labels)
+    loose = np.flatnonzero((sizes[labels] <= 4) & (sizes[labels] < sizes.max()))
+    if not len(loose):
+        return mesh, groups
+    faces = np.asarray(mesh.faces)
+    vertices = np.asarray(mesh.vertices)
+    floor = mesh.bounds[0, 2] + 1e-5
+    discarded = []
+    for label in np.unique(labels[loose]):
+        ids = loose[labels[loose] == label]
+        if vertices[faces[ids], 2].min() <= floor or mesh.area_faces[ids].sum() > 0.10:
+            continue
+        sheet = trimesh.Trimesh(vertices, faces[ids], process=False)
+        edges = set(map(tuple, _boundary_edges(sheet)))
+        if edges and edges <= selected:
+            discarded.extend(ids)
+            selected.difference_update(edges)
+    if not discarded:
+        return mesh, groups
+    retained = trimesh.Trimesh(vertices, np.delete(faces, discarded, axis=0), process=False, metadata=mesh.metadata)
+    loops, unresolved = find_printable_holes(retained)
+    options = [(loop,) for loop in loops]
+    if unresolved:
+        options.extend(find_touching_holes(retained))
+    remaining = [option for option in options if _opening_edges(option) <= selected]
+    if _opening_edges([ring for group in remaining for ring in group]) != selected:
+        return mesh, groups
+    retained.metadata["hole_fill_scrap_faces"] = len(discarded)
+    return retained, remaining
+
+
 def fill_selected_openings(mesh, groups, *, hollow=False, flat=False):
+    if not groups:
+        return mesh
+    mesh, groups = discard_selected_cut_scraps(mesh, groups)
+    if not groups:
+        mesh.remove_unreferenced_vertices()
+        if not len(_boundary_edges(mesh)) and mesh.is_volume and mesh.body_count == 1:
+            if hollow:
+                verify_exported_opening(mesh)
+            mesh.metadata["printable_open_draft"] = False
+        return mesh
     if len(groups) == 1:
         return fill_printable_holes(mesh, groups[0], hollow=hollow, flat=flat)
-    loops, unresolved = find_printable_holes(mesh)
+    boundary = _boundary_edges(mesh)
+    loops, unresolved = find_printable_holes(mesh, edges=boundary)
     if all(len(group) == 1 for group in groups):
         rings = [group[0] for group in groups]
         if all(len(ring) < 128 and any(np.array_equal(ring, loop) for loop in loops) for ring in rings):
             expected = sum(map(len, loops)) + unresolved - sum(map(len, rings))
             try:
-                return finish_hole_group(mesh, mesh, rings, expected, [], hollow=hollow, flat=flat)
+                result = finish_hole_group(mesh, mesh, rings, expected, [], hollow=hollow, flat=flat)
             except CutClosureError:
                 pass
+            else:
+                from .model_color import inherit_patch_enamel
+
+                inherit_patch_enamel(mesh, result, rings)
+                return result
 
     def key(current, group):
         return frozenset(frozenset(map(tuple, current.vertices[ring].astype(np.float32))) for ring in group)
@@ -667,20 +872,34 @@ def fill_selected_openings(mesh, groups, *, hollow=False, flat=False):
         if not index:
             selected = groups[0]
         else:
-            loops, unresolved = find_printable_holes(result)
+            boundary = _boundary_edges(result)
+            loops, unresolved = find_printable_holes(result, edges=boundary)
             options = [(loop,) for loop in loops]
             if unresolved:
                 options.extend(find_touching_holes(result))
             selected = next((group for group in options if key(result, group) == target), None)
             if selected is None:
                 raise CutClosureError("Another selected opening changed during repair. Fill the openings separately.")
-        result = fill_printable_holes(result, selected, hollow=hollow, flat=flat)
+        result = _fill_printable_holes(result, selected, hollow=hollow, flat=flat, boundary=boundary, loops=loops)
     return result
 
 
 def fill_printable_holes(mesh, rings, *, hollow=False, flat=False):
     """Replace one opening or a group sharing a junction, as a single edit."""
-    loops, unresolved = find_printable_holes(mesh)
+    boundary = _boundary_edges(mesh)
+    loops, _ = find_printable_holes(mesh, edges=boundary)
+    return _fill_printable_holes(mesh, rings, hollow=hollow, flat=flat, boundary=boundary, loops=loops)
+
+
+def _fill_printable_holes(mesh, rings, *, hollow, flat, boundary, loops):
+    from .model_color import inherit_patch_enamel
+
+    result = _build_hole_patch(mesh, rings, hollow=hollow, flat=flat, boundary=boundary, loops=loops)
+    inherit_patch_enamel(mesh, result, rings)
+    return result
+
+
+def _build_hole_patch(mesh, rings, *, hollow, flat, boundary, loops):
     options = [(loop,) for loop in loops] if len(rings) == 1 else find_touching_holes(mesh)
     if not any(len(rings) == len(option) and all(
         np.array_equal(ring, loop) for ring, loop in zip(rings, option, strict=True)
@@ -688,19 +907,19 @@ def fill_printable_holes(mesh, rings, *, hollow=False, flat=False):
         raise ModelBuildError("This opening has changed. Find holes again.")
     rim_ids, rim_counts = np.unique(np.concatenate(rings), return_counts=True)
     junction_ids = rim_ids[rim_counts > 1]
-    expected = sum(map(len, loops)) + unresolved - sum(map(len, rings))
+    expected = len(boundary) - sum(map(len, rings))
     if max(map(len, rings)) >= 128:
         from .local_hole_fill import remesh_opening
 
-        rebuilt = remesh_opening(mesh, rings, flat=flat)
+        rebuilt = remesh_opening(mesh, rings, flat=flat, boundary=boundary)
         if rebuilt is not None:
             # Detached one-triangle scraps near the repaired rim have no
             # enclosed volume and must not be filled into double-sided shells.
-            boundary = _boundary_edges(rebuilt)
-            if len(boundary):
-                counts = np.bincount(rebuilt.edges_unique_inverse)
+            counts = np.bincount(rebuilt.edges_unique_inverse)
+            open_count = np.count_nonzero(counts == 1)
+            if open_count:
                 scraps = (counts[rebuilt.edges_unique_inverse].reshape(-1, 3) == 1).all(axis=1)
-                if scraps.any() and 3 * scraps.sum() == len(boundary):
+                if scraps.any() and 3 * scraps.sum() == open_count:
                     points = rebuilt.vertices[np.unique(rebuilt.faces[scraps])]
                     if cKDTree(mesh.vertices[rim_ids]).query(points)[0].max() <= 2.0:
                         rebuilt.update_faces(~scraps)
@@ -739,12 +958,12 @@ def finish_hole_group(mesh, candidate, rings, expected_open_edges, junction_ids,
         candidate = flat_fill_cut_rim(candidate, ring) if flat else close_cut_rim(candidate, ring)
     orient_volume_faces(candidate)
     result = printable_edit_at_stl_precision(candidate, closed=expected_open_edges == 0)
-    remaining, remaining_unresolved = find_printable_holes(result)
-    if sum(map(len, remaining)) + remaining_unresolved != expected_open_edges:
+    counts = np.bincount(result.edges_unique_inverse)
+    if np.count_nonzero(counts == 1) != expected_open_edges:
         raise CutClosureError("The patch did not close just the selected open edges.")
     if not result.is_winding_consistent or not np.isclose(result.bounds[0, 2], mesh.bounds[0, 2], atol=1e-5, rtol=0):
         raise CutClosureError("The patch did not preserve the original base and surface orientation.")
-    if np.any(np.bincount(result.edges_unique_inverse) > 2):
+    if np.any(counts > 2):
         raise CutClosureError("The patch created an edge shared by more than two faces.")
     junctions = np.asarray(mesh.vertices[np.asarray(junction_ids, dtype=np.int64)], dtype=np.float32)
     if len(junctions):
@@ -760,7 +979,7 @@ def finish_hole_group(mesh, candidate, rings, expected_open_edges, junction_ids,
     result.metadata.pop("junction_corner_repair", None)
     result.metadata.pop("rim_band_repair", None)
     result.metadata["printable_open_draft"] = True
-    if not remaining and not remaining_unresolved and result.is_volume and result.body_count == 1:
+    if not expected_open_edges and result.is_volume and result.body_count == 1:
         if hollow:
             verify_exported_opening(result)
         result.metadata.pop("printable_open_draft", None)
@@ -776,7 +995,7 @@ def printable_edit_at_stl_precision(candidate, *, closed):
         return result
     # STL rounding can collapse a nearly coincident sliver away from the edit.
     # Simplify the closed double-precision surface by 10 nanometres before casting.
-    from experiments.widened_base_example import as_manifold
+    from .manifold_mesh import as_manifold
 
     try:
         raw = as_manifold(candidate).simplify(1e-5).to_mesh64()
@@ -951,7 +1170,8 @@ def recessed_surface_patch(mesh, marked, *, smooth_join=False):
 def carve_folded_selection(mesh, marked):
     """Subtract a local solid from a protrusion, protecting every retained facet."""
     import pyvista as pv
-    from manifold3d import Manifold, Mesh64
+    from manifold3d import Manifold
+    from .manifold_mesh import mesh64_from_mesh
 
     vertices, faces = np.asarray(mesh.vertices), np.asarray(mesh.faces)
     patch = trimesh.Trimesh(vertices, faces[marked], process=False)
@@ -999,11 +1219,8 @@ def carve_folded_selection(mesh, marked):
     if not cutter.is_volume:
         return None
 
-    def solid(part):
-        return Manifold(Mesh64(vert_properties=np.ascontiguousarray(part.vertices, dtype=np.float64),
-                               tri_verts=np.ascontiguousarray(part.faces, dtype=np.uint64)))
-
-    pieces = sorted((solid(mesh) - solid(cutter)).decompose(), key=lambda p: p.volume(), reverse=True)
+    subtraction = Manifold(mesh64_from_mesh(mesh)) - Manifold(mesh64_from_mesh(cutter))
+    pieces = sorted(subtraction.decompose(), key=lambda p: p.volume(), reverse=True)
     if not pieces or any(abs(part.volume()) > 0.01 for part in pieces[1:]):
         return None
     raw = pieces[0].to_mesh64()
@@ -1104,7 +1321,8 @@ def close_brush_gaps(mesh, marked, on_floor):
 
 
 def edit_printable(mesh, selected, *, smooth=False, hollow=False, smooth_strength=0.5, brush_radius=3.0,
-                   smoothed_vertices=None, shrink_smooth=False, add_volume=False):
+                   smoothed_vertices=None, shrink_smooth=False, add_volume=False, preserve_stroke=False,
+                   interactive=False, checked_live=False):
     faces = np.asarray(mesh.faces)
     vertices = np.asarray(mesh.vertices)
     if not len(selected):
@@ -1125,7 +1343,16 @@ def edit_printable(mesh, selected, *, smooth=False, hollow=False, smooth_strengt
             smoothing_peak = float(np.linalg.norm(smoothed_vertices - vertices, axis=1).max())
         collapsed = 0
         stroke_fraction = 1.0
-        if shrink_smooth or open_draft:
+        limited_vertices = 0
+        if smoothed_vertices is not None and (add_volume or preserve_stroke):
+            # Use exactly the changed patch. Neighbors of moved vertices are
+            # also affected, including faces outside the original brush mask.
+            moved = np.any(smoothed_vertices != vertices, axis=1)
+            marked = moved[faces].any(axis=1)
+            if not checked_live:
+                candidate, limited_vertices = validate_added_volume(mesh, candidate, marked)
+            smoothing_peak = float(np.linalg.norm(candidate.vertices - vertices, axis=1).max())
+        elif shrink_smooth or open_draft:
             patch_options = {"reduce": False} if add_volume or open_draft else {}
             try:
                 candidate, collapsed = finish_shrink_smooth(candidate, marked, **patch_options)
@@ -1159,18 +1386,20 @@ def edit_printable(mesh, selected, *, smooth=False, hollow=False, smooth_strengt
         marked_count = int(marked.sum())
         before_islands = marked.copy()
         marked = remove_cut_islands(mesh, marked, on_floor)
+        removed = trimesh.Trimesh(vertices, faces[marked], process=False)
+        edges = _boundary_edges(removed)
+        loops, unresolved = find_printable_holes(removed, edges=edges)
         carved = None
         candidate = None
         blend_faces = 0
         if marked_count >= 128:
             from .local_hole_fill import remesh_opening
 
-            removed = trimesh.Trimesh(vertices, faces[marked], process=False)
-            rings, unresolved = find_printable_holes(removed)
+            rings = loops
             if unresolved:
                 groups = find_touching_holes(removed)
                 if sum(len(r) for group in groups for r in group) == unresolved:
-                    rings.extend(r for group in groups for r in group)
+                    rings = [*loops, *(r for group in groups for r in group)]
                 else:
                     rings = []
             if rings:
@@ -1191,9 +1420,6 @@ def edit_printable(mesh, selected, *, smooth=False, hollow=False, smooth_strengt
             retained = trimesh.Trimesh(vertices, faces[~marked], process=False)
             # The seam is shared by both sides of the cut on a closed input.
             # Find it from the small removed side without sorting the full model.
-            removed = trimesh.Trimesh(vertices, faces[marked], process=False)
-            edges = _boundary_edges(removed)
-            loops = _boundary_loops(removed, edges=edges)
             try:
                 if sum(map(len, loops)) != len(edges):
                     raise CutClosureError("The cut rim has a junction where several edges meet.")
@@ -1204,8 +1430,7 @@ def edit_printable(mesh, selected, *, smooth=False, hollow=False, smooth_strengt
                 candidate = recessed_surface_patch(mesh, marked)
                 if candidate is None:
                     groups = find_touching_holes(removed)
-                    simple, _ = find_printable_holes(removed)
-                    boundaries = [*simple, *(ring for group in groups for ring in group)]
+                    boundaries = [*loops, *(ring for group in groups for ring in group)]
                     if boundaries and sum(map(len, boundaries)) == len(edges):
                         try:
                             candidate = repair_rim_band(
@@ -1229,8 +1454,15 @@ def edit_printable(mesh, selected, *, smooth=False, hollow=False, smooth_strengt
         orient_volume_faces(candidate)
 
     # Merge and validate at the coordinate precision the STL export will use.
-    result = printable_edit_at_stl_precision(candidate, closed=not open_draft)
-    if open_draft:
+    unchanged_floor = (interactive and smoothed_vertices is not None and len(candidate.vertices) == len(vertices) and
+                       np.array_equal(candidate.vertices[on_floor], vertices[on_floor]))
+    fast_stroke = interactive and smooth and smoothed_vertices is not None and unchanged_floor and not open_draft
+    result = candidate if fast_stroke else printable_edit_at_stl_precision(candidate, closed=not open_draft)
+    if fast_stroke:
+        # The triangle indices and the bottom vertices are unchanged. STL
+        # precision and the complete volume are checked on export.
+        result.metadata["sculpt_export_validation_pending"] = True
+    elif open_draft:
         before = vertices[_boundary_edges(mesh)].astype(np.float32).reshape(-1, 3)
         after = result.vertices[_boundary_edges(result)].reshape(-1, 3)
         if (len(before) != len(after) or result.body_count != mesh.body_count
@@ -1240,17 +1472,21 @@ def edit_printable(mesh, selected, *, smooth=False, hollow=False, smooth_strengt
         result.metadata["printable_open_draft"] = True
     elif not result.is_volume or result.body_count != 1 or not np.isclose(result.bounds[0, 2], bottom, atol=1e-5, rtol=0):
         raise ModelBuildError("The edit did not leave one closed model at the original base height.")
-    if hollow and not open_draft:
+    if hollow and not open_draft and not fast_stroke:
         verify_exported_opening(result)
     result.metadata["model_type"] = "Hollow" if hollow else mesh.metadata.get("model_type")
     for key in ("engraved_name", "engraved_height_mm", "engraving_wall", "engraving_cut_height",
                 "engraving_rear_rotation", "engraving_molar_targets", "engraving_gingival_heights",
-                "engraving_has_backing", "engraving_tooth_columns", "color_crown_cells", "attached_crowns", "crown_overlaps"):
+                "engraving_has_backing", "engraving_tooth_columns", "color_crown_cells", "color_restored_crown_points",
+                "hollow_effective_wall_thickness_mm", "attached_crowns", "crown_overlaps"):
         if key in mesh.metadata:
             result.metadata[key] = mesh.metadata[key]
     result.metadata["marked_faces_requested"] = requested
     result.metadata["marked_faces_applied"] = int(marked.sum()) if smooth else selected_count
     if not smooth:
+        from .model_color import inherit_patch_enamel
+
+        inherit_patch_enamel(mesh, result, loops)
         result.metadata["cut_island_faces"] = int(marked.sum()) - marked_count
         result.metadata["folded_rim_repair"] = carved is not None
         result.metadata["rim_band_repair"] = bool(candidate.metadata.get("rim_band_repair"))
@@ -1266,6 +1502,8 @@ def edit_printable(mesh, selected, *, smooth=False, hollow=False, smooth_strengt
             result.metadata["smoothing_stroke_fraction"] = stroke_fraction
         if collapsed:
             result.metadata["smooth_removed_faces"] = collapsed
+        if limited_vertices:
+            result.metadata["sculpt_limited_vertices"] = limited_vertices
     return result
 
 
@@ -1321,8 +1559,39 @@ def smooth_selection(mesh, marked, on_floor, strength, brush_radius, *, shrink=F
 class SmoothCollisionError(ModelBuildError):
     """The smoothed surface crosses the retained mesh or itself."""
 
+    def __init__(self, message, vertices=()):
+        super().__init__(message)
+        self.vertices = vertices
 
-def finish_shrink_smooth(candidate, marked, *, reduce=True):
+
+def validate_added_volume(original, candidate, marked):
+    """Retain the full stroke except at vertices involved in a collision."""
+    base = np.asarray(original.vertices)
+    points = candidate.vertices.copy()
+    reduced = set()
+    for step in range(12):
+        try:
+            verified, _ = finish_shrink_smooth(candidate, marked, reduce=False, report_contacts=True)
+            return verified, len(reduced)
+        except SmoothCollisionError as exc:
+            local = np.unique(exc.vertices).astype(np.int64)
+            local = local[np.linalg.norm(points[local] - base[local], axis=1) > 1e-7]
+            if not len(local) or step == 11:
+                raise
+            reduced.update(local.tolist())
+            if step < 5:
+                points[local] = base[local] + 0.55 * (points[local] - base[local])
+            else:
+                points[local] = base[local]
+            moved = np.any(np.abs(points - base) > 1e-7, axis=1)
+            if not moved.any():
+                raise SmoothCollisionError("There is no room to add material at this spot without touching the opposite wall.") from exc
+            marked = moved[candidate.faces].any(axis=1)
+            candidate = trimesh.Trimesh(points.copy(), candidate.faces, process=False)
+    raise AssertionError("Unreachable Add validation state.")
+
+
+def finish_shrink_smooth(candidate, marked, *, reduce=True, report_contacts=False):
     """Check the altered patch for crossings, then optionally reduce its interior."""
     vertices = np.asarray(candidate.vertices)
     faces = np.asarray(candidate.faces)
@@ -1337,16 +1606,41 @@ def finish_shrink_smooth(candidate, marked, *, reduce=True):
     for axis in range(3):
         coord = vertices[nearby, axis]
         nearby = nearby[(coord.min(axis=1) <= upper[axis]) & (coord.max(axis=1) >= lower[axis])]
-    context = trimesh.Trimesh(vertices, nearby, process=False)
-    context.remove_unreferenced_vertices()
-    locator = patch_locator(context) if len(nearby) else None
+    contacts = [] if report_contacts else None
 
     def clear(points, triangles):
-        if patch_intersects_retained(points, triangles, nearby, locator):
+        # MeshLib's native broad phase handles the common collision-free case
+        # without testing every triangle in Python. Fall back to the detailed
+        # check when the local mesh has invalid or intersecting faces.
+        from meshlib import mrmeshnumpy as mn, mrmeshpy as mr
+
+        local_faces = np.vstack((triangles, nearby))
+        ids, inverse = np.unique(local_faces, return_inverse=True)
+        native = mn.meshFromFacesVerts(inverse.reshape(-1, 3).astype(np.int32),
+                                       points[ids].astype(np.float32))
+        surroundings = nearby
+        if native.topology.numValidFaces() == len(local_faces):
+            hits = mr.findSelfCollidingTrianglesBS(mr.MeshPart(native))
+            if not hits.any():
+                return True
+            # Only faces flagged by the native broad phase need the detailed
+            # shared-edge/coplanar check. Retained-to-retained hits predate the stroke.
+            if np.array_equal(mn.getNumpyFaces(native.topology), inverse.reshape(-1, 3)):
+                suspects = np.flatnonzero(mn.getNumpyBitSet(hits))
+                split = np.searchsorted(suspects, len(triangles))
+                surroundings = nearby[suspects[split:] - len(triangles)]
+                triangles = triangles[suspects[:split]]
+                if not len(triangles):
+                    return True
+        context = trimesh.Trimesh(vertices, surroundings, process=False)
+        context.remove_unreferenced_vertices()
+        locator = patch_locator(context) if len(surroundings) else None
+        if patch_intersects_retained(points, triangles, surroundings, locator, contact_ids=contacts):
             return False
         local = trimesh.Trimesh(points, triangles, process=False)
         local.remove_unreferenced_vertices()
-        return not patch_intersects_retained(points, triangles, triangles, patch_locator(local), self_check=True)
+        return not patch_intersects_retained(points, triangles, triangles, patch_locator(local), self_check=True,
+                                             contact_ids=contacts)
 
     if reduce and len(patch) >= 64:
         reduced = simplify_closure_patch(
@@ -1358,7 +1652,8 @@ def finish_shrink_smooth(candidate, marked, *, reduce=True):
             if reduced.is_volume and reduced.body_count == 1:
                 return reduced, len(faces) - len(reduced.faces)
     if not clear(vertices, patch):
-        raise SmoothCollisionError("The brush edit would cross another part of the model. Try less strength or a smaller brush.")
+        raise SmoothCollisionError("The brush edit would cross another part of the model. Try less strength or a smaller brush.",
+                                   tuple(contacts or ()))
     return candidate, 0
 
 
@@ -1370,6 +1665,30 @@ def smooth_brush_axis(face_cross):
     return None
 
 
+def compress_protrusion(points, faces, movable, crosses, center, radius, strength, ordinary):
+    """Lower a protrusion as a sheet, preserving the spacing of folded sides."""
+    axis = smooth_brush_axis(crosses)
+    if axis is None or center is None:
+        return ordinary
+    verts = np.unique(faces)
+    relative = np.asarray(points[verts]) - center
+    h = relative @ axis
+    r = np.sqrt(np.maximum(0., np.einsum("ij,ij->i", relative, relative) - h*h)) / radius
+    collar = (r >= 0.60) & (r <= 1.)
+    if collar.sum() < 6:
+        return ordinary
+    level = np.median(h[collar])
+    # A tall feature with steep sides is a poor candidate for shrinking
+    # along individual vertex normals: opposing sides pinch together.
+    steep = crosses @ axis < 0.45 * np.linalg.norm(crosses, axis=1)
+    if not steep.any() or not np.any((h > level + 0.10) & (r < 0.65)):
+        return ordinary
+    idx = np.searchsorted(verts, movable)
+    fade = np.clip((1. - r[idx]) / 0.45, 0., 1.)
+    drop = np.maximum(0., h[idx] - level) * fade**2 * (3. - 2.*fade)
+    return -(min(0.55, 0.5 * strength) * drop)[:, None] * axis
+
+
 def folded_smooth_faces(before, after, axis=None):
     folded = np.einsum("ij,ij->i", before, after) <= 0
     if axis is not None:
@@ -1379,7 +1698,23 @@ def folded_smooth_faces(before, after, axis=None):
     return folded
 
 
-def smooth_patch_offsets(original, selected_faces, movable, strength, brush_radius, *, shrink=False, center=None):
+def sculpt_edges(faces, vertex_count):
+    """Deduplicate undirected edges in a compact index space."""
+    a, b = trimesh.geometry.faces_to_edges(faces).T
+    keys = np.unique(np.minimum(a, b) * vertex_count + np.maximum(a, b))
+    return np.column_stack((keys // vertex_count, keys % vertex_count))
+
+
+def sum_sculpt_normals(faces, vectors, count):
+    indices = faces.ravel()
+    return np.column_stack([
+        np.bincount(indices, weights=np.repeat(component, 3), minlength=count)
+        for component in vectors.T
+    ])
+
+
+def smooth_patch_offsets(original, selected_faces, movable, strength, brush_radius, *,
+                         shrink=False, center=None, before=None, check_folds=True):
     """Solve the same normal displacement using only vertices within the dab."""
     # Compact indices keep the trial coordinates and masks local to the patch.
     local_ids, inverse = np.unique(selected_faces, return_inverse=True)
@@ -1388,7 +1723,7 @@ def smooth_patch_offsets(original, selected_faces, movable, strength, brush_radi
     movable = np.searchsorted(local_ids, movable)
     movable_mask = np.zeros(len(local_ids), dtype=bool)
     movable_mask[movable] = True
-    edges = np.unique(np.sort(trimesh.geometry.faces_to_edges(local_faces), axis=1), axis=0)
+    edges = sculpt_edges(local_faces, len(local_points))
     directed = np.vstack((edges, edges[:, ::-1]))
     targets, neighbors = directed[movable_mask[directed[:, 0]]].T
     indices = np.searchsorted(movable, targets)
@@ -1404,17 +1739,16 @@ def smooth_patch_offsets(original, selected_faces, movable, strength, brush_radi
         (-weights[internal], (indices[internal], np.searchsorted(movable, neighbors[internal]))),
         shape=(len(movable), len(movable)),
     )
-    rhs = np.zeros((len(movable), 3))
-    np.add.at(rhs, indices, weights[:, None] * offsets)
+    rhs = np.column_stack([
+        np.bincount(indices, weights=weights * component, minlength=len(movable)) for component in offsets.T
+    ])
     offset = spsolve(diags(diagonal, format="csc") + laplacian.tocsc(), rhs)
 
     # Move along the local surface normal. This relieves bumps while leaving
     # the planar walls and their existing triangulation in place.
-    before = trimesh.triangles.cross(local_points[local_faces])
-    normals = np.zeros_like(offset)
-    for corner in local_faces.T:
-        free = movable_mask[corner]
-        np.add.at(normals, np.searchsorted(movable, corner[free]), before[free])
+    if before is None:
+        before = trimesh.triangles.cross(local_points[local_faces])
+    normals = sum_sculpt_normals(local_faces, before, len(local_points))[movable]
     normals /= np.maximum(np.linalg.norm(normals, axis=1), 1e-12)[:, None]
     depth = np.einsum("ij,ij->i", offset, normals)
     axis = smooth_brush_axis(before) if shrink else None
@@ -1423,18 +1757,30 @@ def smooth_patch_offsets(original, selected_faces, movable, strength, brush_radi
         if axis is None:
             offset = 0.75 * normals * depth[:, None] + 0.25 * offset
         else:
-            offset = (offset @ axis)[:, None] * axis
+            offset = np.einsum("ij,j->i", offset, axis)[:, None] * axis
         if center is not None:
             vector = local_points[movable] - center
             if axis is not None:
-                vector -= (vector @ axis)[:, None] * axis
+                vector -= np.einsum("ij,j->i", vector, axis)[:, None] * axis
             radial = np.linalg.norm(vector, axis=1) / max(brush_radius, 0.25)
             fade = np.clip((1.1 - radial) / 0.65, 0, 1)
             offset *= (fade**2 * (3 - 2 * fade))[:, None]
         offset *= np.minimum(1, step / np.maximum(np.linalg.norm(offset, axis=1), 1e-12))[:, None]
     else:
         offset = normals * np.clip(depth, -0.4 * strength, 0.4 * strength)[:, None]
+        # On a narrow spike the side normals point sideways. Move steep
+        # vertices toward the surrounding sheet along its normal as well,
+        # so repeated smoothing reduces height instead of just pinching it.
+        sheet = smooth_brush_axis(before)
+        if sheet is not None and (~movable_mask).any():
+            heights = (local_points - local_points[0]) @ sheet
+            relief = heights[movable] - np.median(heights[~movable_mask])
+            steep = (1. - np.minimum(1., np.abs(normals @ sheet))) * np.clip(relief / smoothing_length, 0., 1.)
+            drop = np.clip(relief, 0., 0.4 * strength)
+            offset = offset * (1. - steep[:, None]) - (steep * drop)[:, None] * sheet
 
+    if not check_folds:
+        return offset
     vertices = local_points.copy()
     # Reduce motion around an individual triangle that would flip. One small
     # or narrow triangle should not weaken the entire brush stroke.
@@ -1498,22 +1844,33 @@ def flatten_offsets(points, faces, ids, movable, center, radius, strength):
 class LiveSmoothBrush:
     """Apply local dabs to a renderable copy without rebuilding the mesh."""
 
-    def __init__(self, mesh):
+    def __init__(self, mesh, *, scan_surface=False, renderable=True):
         self.faces = np.asarray(mesh.faces)
         self.original = np.asarray(mesh.vertices)
-        self.surface = surface(mesh).copy(deep=True)
+        self.surface = surface(mesh).copy(deep=True) if renderable else None
+        self.points = self.surface.points if renderable else self.original.copy()
         self.counts = np.bincount(self.faces.ravel(), minlength=len(mesh.vertices))
-        self.floor = float(mesh.bounds[0, 2]) + 1e-5
+        self.floor = None if scan_surface else float(mesh.bounds[0, 2]) + 1e-5
         self.has_editable_interior = False
+        self._smooth_anchor = None
+        self._smooth_passes = 0
+        self.all_dabs_checked = True
+        self.affected_faces = np.empty(0, dtype=np.int64)
+        self._vertex_corners = None
+        self._vertex_offsets = None
+        self._add_locator = None
+        self._add_ray_mesh = None
+        self._add_rays_initialized = False
+        self.add_clearance_limited = False
         self.open_rim = np.zeros(len(self.original), dtype=bool)
-        if mesh.metadata.get("printable_open_draft"):
+        if scan_surface or mesh.metadata.get("printable_open_draft"):
             self.open_rim[_boundary_edges(mesh)] = True
         self.offset_bound = 0.0
-        points = self.surface.points
-        self.normal_sums = np.zeros_like(points)
+        if not renderable:
+            return
+        points = self.points
         cross = trimesh.triangles.cross(points[self.faces])
-        for corner in self.faces.T:
-            np.add.at(self.normal_sums, corner, cross)
+        self.normal_sums = sum_sculpt_normals(self.faces, cross, len(points))
         self.surface.point_data["Normals"] = self.normal_sums.copy()
         self.surface.point_data.active_normals_name = "Normals"
         self._refresh_normals(slice(None))
@@ -1522,49 +1879,297 @@ class LiveSmoothBrush:
         sums = self.normal_sums[ids]
         self.surface.point_data["Normals"][ids] = sums / np.maximum(np.linalg.norm(sums, axis=1), 1e-12)[:, None]
 
-    def dab(self, selected, strength, radius, *, shrink=False, flatten=False, add=False, center=None):
+    def reset_worker_positions(self, mesh):
+        """Begin a dynamic dab with unchanged connectivity and current geometry."""
+        self.original = np.asarray(mesh.vertices)
+        np.copyto(self.points, self.original)
+        self._add_locator = self._add_ray_mesh = None
+        self._add_rays_initialized = False
+        self.offset_bound = 0.
+
+    def prepare_incidence(self):
+        if self._vertex_corners is None:
+            self._vertex_corners = np.argsort(self.faces.ravel(), kind="stable") // 3
+            self._vertex_offsets = np.r_[0, np.cumsum(self.counts)]
+
+    def prepare_add_clearance(self):
+        if self._add_rays_initialized:
+            return
+        from meshlib import mrmeshnumpy
+
+        try:
+            native = mrmeshnumpy.meshFromFacesVerts(self.faces.astype(np.int32), self.original.astype(np.float32))
+            if np.array_equal(mrmeshnumpy.getNumpyFaces(native.topology), self.faces):
+                native.getAABBTree()
+                self._add_ray_mesh = native
+        except (RuntimeError, ValueError):
+            pass  # VTK handles scans MeshLib cannot index without changing face IDs.
+        self._add_rays_initialized = True
+
+    def _limit_add_clearance(self, movable, points, destination):
+        # Temporary slices in the ray loop need no VTK metadata. These are
+        # views, so clipping the destination still updates the caller's array.
+        points = np.asarray(points)
+        destination = np.asarray(destination)
+        self.prepare_add_clearance()
+        gap = 0.025
+        lookahead = 0.12
+        t, sub, cell = mutable(0.), mutable(0), mutable(0)
+        hit, param = [0.] * 3, [0.] * 3
+        starts = points[movable]
+        offsets = destination - starts
+        lengths = np.linalg.norm(offsets, axis=1)
+        indices = np.flatnonzero(lengths >= 0.003)
+        if self._add_ray_mesh is not None and len(indices):
+            from meshlib import mrmeshnumpy as mn, mrmeshpy as mr
+
+            directions = offsets[indices] / lengths[indices, None]
+            ray_length = lengths[indices] + lookahead
+            origin = mn.pointCloudFromPoints((starts[indices] + directions * 1e-5).astype(np.float32))
+            rays = mn.pointCloudFromPoints((directions * ray_length[:, None]).astype(np.float32))
+            distances = mr.std_vector_float()
+            faces = mr.std_vector_Id_FaceTag()
+            intersecting = mr.BitSet()
+            hits = mr.MultiRayMeshIntersectResult()
+            hits.rayDistances, hits.isectFaces = distances, faces
+            hits.intersectingRays = intersecting
+            mr.multiRayMeshIntersect(mr.MeshPart(self._add_ray_mesh), mr.std_vector_Vector3_float(origin.points.vec),
+                                     mr.std_vector_Vector3_float(rays.points.vec), hits, 0., 1.)
+            found = np.flatnonzero(mn.getNumpyBitSet(intersecting))
+            face_ids = np.fromiter((int(faces[int(i)]) for i in found), dtype=np.int64, count=len(found))
+            triangles = self.faces[face_ids]
+            incident = (triangles == movable[indices[found], None]).any(axis=1)
+            ordinary = found[~incident]
+            if len(ordinary):
+                normals = trimesh.triangles.cross(self.original[triangles[~incident]])
+                incidence = np.abs(np.einsum("ij,ij->i", normals, directions[ordinary]))
+                incidence /= np.maximum(1e-12, np.linalg.norm(normals, axis=1))
+                clearance = gap / np.maximum(gap / lookahead, incidence)
+                distance = np.fromiter((distances[int(i)] for i in ordinary), dtype=float, count=len(ordinary))
+                available = distance * ray_length[ordinary] + 1e-5 - clearance
+                limited = available < lengths[indices[ordinary]]
+                slots = indices[ordinary[limited]]
+                destination[slots] = starts[slots] + np.maximum(0., available[limited, None]) * directions[ordinary[limited]]
+                self.add_clearance_limited |= bool(limited.any())
+            indices = indices[found[incident]]
+        if len(indices) and self._add_locator is None:
+            self._add_locator = patch_locator(trimesh.Trimesh(self.original, self.faces, process=False))
+        for index in indices:
+            vertex, start, length = movable[index], starts[index], lengths[index]
+            direction = offsets[index] / length
+            origin = start + direction * 1e-5
+            stop = destination[index] + direction * lookahead
+            for _ in range(4):
+                if not self._add_locator.IntersectWithLine(origin, stop, 1e-7, t, hit, param, sub, cell):
+                    break
+                face = self.faces[int(cell)]
+                if vertex not in face:
+                    a, b, c = self.original[face]
+                    normal = np.cross(b - a, c - a)
+                    incidence = abs(float(normal @ direction)) / max(1e-12, np.linalg.norm(normal))
+                    clearance = gap / max(gap / lookahead, incidence)
+                    distance = float(np.dot(np.asarray(hit) - start, direction))
+                    if distance < length + clearance:
+                        destination[index] = start + max(0., distance - clearance) * direction
+                        self.add_clearance_limited = True
+                    break
+                # Ignore the faces incident to the vertex the brush is moving.
+                origin = np.asarray(hit) + direction * 1e-5
+                if np.dot(stop - origin, direction) <= 0.:
+                    break
+
+    @staticmethod
+    def _draw_offsets(relative, direction, radius, strength, hardness=0.):
+        # Use the brush footprint for width. A recessed vertex at its centre
+        # should receive a full dab even when the rim is closer to the cursor.
+        elevation = relative @ direction
+        radial_sq = np.maximum(0., np.einsum("ij,ij->i", relative, relative) - elevation**2)
+        radial = np.sqrt(radial_sq) / radius
+        radial = np.maximum(0., radial - hardness) / max(1e-6, 1. - hardness)
+        profile = np.maximum(0., 1. - radial**2)**2
+        base = 0.06 * radius * strength
+        # Recesses get an extra lift without reducing growth on a convex crown.
+        core = elevation[radial_sq <= (0.75 * radius)**2]
+        if len(core) < 3:
+            core = elevation
+        level = np.quantile(core, 0.65)
+        deficit = np.maximum(level - elevation, 0.)
+        lift = base + 0.5 * np.minimum(deficit, 3. * base)
+        return (lift * profile)[:, None] * direction
+
+    def _checked_smooth_destination(self, selected, movable, destination):
+        """Limit a dab against the last visible positions, before drawing it."""
+        if self._add_locator is None:
+            self._add_locator = patch_locator(trimesh.Trimesh(self.original, self.faces, process=False))
+        points = np.asarray(self.points)
+        moved_faces = self.faces[selected]
+        bounds_points = np.vstack((points[np.unique(moved_faces)], destination))
+        padding = self.offset_bound + 1e-5
+        bounds = np.column_stack((bounds_points.min(0) - padding, bounds_points.max(0) + padding))
+        hits = vtkIdList()
+        self._add_locator.FindCellsWithinBounds(bounds.ravel(), hits)
+        nearby = np.fromiter((hits.GetId(i) for i in range(hits.GetNumberOfIds())), dtype=np.int64)
+        region = np.union1d(nearby, selected)
+        vertices, indices = np.unique(self.faces[region], return_inverse=True)
+        original = trimesh.Trimesh(points[vertices], indices.reshape(-1, 3), process=False)
+        local = np.searchsorted(vertices, movable)
+        proposed = np.array(original.vertices)
+        proposed[local] = destination
+        changed = np.any(proposed != original.vertices, axis=1)
+        candidate = trimesh.Trimesh(proposed, original.faces, process=False)
+        try:
+            safe, _ = validate_added_volume(original, candidate, changed[original.faces].any(axis=1))
+        except SmoothCollisionError:
+            return points[movable]
+        return np.asarray(safe.vertices)[local]
+
+    def dab(self, selected, strength, radius, *, shrink=False, flatten=False, add=False, center=None, subtract=False, hardness=0., auto_smooth=0., polish=False, check_smooth_collision=True):
         faces = self.faces[selected]
-        points = self.surface.points
+        points = self.points
+        if add:
+            # Sample the underlying surface before the stroke deforms it.
+            # A single direction prevents neighboring points from inflating
+            # away from each other on noisy scans.
+            normals = trimesh.triangles.cross(self.original[faces])
+            direction = normals.sum(axis=0)
+            length = np.linalg.norm(direction)
+            if length <= max(1e-12, 0.1 * np.linalg.norm(normals, axis=1).sum()):
+                return False
+            direction /= length
         ids, counts = np.unique(faces, return_counts=True)
-        movable = ids[(counts == self.counts[ids]) & (points[ids, 2] > self.floor) & ~self.open_rim[ids]]
+        editable = ~self.open_rim[ids]
+        if self.floor is not None:
+            editable &= points[ids, 2] > self.floor
+        movable = ids[editable & (counts == self.counts[ids])]
+        expand_faces = add or not len(movable)
+        if expand_faces:
+            center = points[ids].mean(axis=0) if center is None else center
+            relative = points[ids] - center
+            distance_sq = np.einsum("ij,ij->i", relative, relative)
+            if add:
+                height = relative @ direction
+                inside = (distance_sq - height**2 < radius**2) & (np.abs(height) < radius)
+            else:
+                inside = distance_sq < radius**2
+            movable = ids[editable & inside]
         if not len(movable):
             return False
         self.has_editable_interior = True
+        if expand_faces:
+            self.prepare_incidence()
+            counts = self.counts[movable]
+            shifts = self._vertex_offsets[movable] - (np.cumsum(counts) - counts)
+            corners = np.arange(counts.sum()) + np.repeat(shifts, counts)
+            selected = np.union1d(selected, self._vertex_corners[corners])
+            faces = self.faces[selected]
+            ids = np.unique(faces)
+        before = trimesh.triangles.cross(points[faces])
         if add:
-            center = points[ids].mean(axis=0) if center is None else center
-            radial = np.linalg.norm(points[movable] - center, axis=1) / max(radius, 1e-6)
-            falloff = np.maximum(0, 1 - radial**2)**2
-            delta = self.surface.point_data["Normals"][movable] * (0.22 * strength * falloff[:, None])
+            axis_draw = -direction if subtract else direction
+            delta = self._draw_offsets(points[movable] - center, axis_draw, radius, strength, hardness)
+            if auto_smooth:
+                # Relax the raised surface inside the same dab, retaining its rim.
+                edges = sculpt_edges(np.searchsorted(ids, faces), len(ids))
+                rows, cols = np.vstack((edges, edges[:, ::-1])).T
+                positions = points[ids].copy()
+                local_movable = np.searchsorted(ids, movable)
+                positions[local_movable] += delta
+                mean = np.column_stack([np.bincount(rows, positions[cols, k], minlength=len(ids))
+                                        for k in range(3)]) / np.maximum(1, np.bincount(rows, minlength=len(ids)))[:, None]
+                weight = np.clip(1 - np.linalg.norm(points[movable] - center, axis=1) / radius, 0, 1)
+                delta += auto_smooth * weight[:, None] * (mean[local_movable] - positions[local_movable])
         elif flatten:
             delta = flatten_offsets(points, faces, ids, movable, center, radius, strength)
             if delta is None:
                 return False
         else:
             try:
-                delta = smooth_patch_offsets(points, faces, movable, strength, radius, shrink=shrink, center=center)
+                delta = smooth_patch_offsets(points, faces, movable, strength, radius, shrink=shrink,
+                                             center=center, before=before, check_folds=False)
             except ModelBuildError:
                 return False
-        offset = points[movable] + delta - self.original[movable]
-        if not (shrink or flatten or add):
-            distance = np.linalg.norm(offset, axis=1)
-            limit = 0.4 * float(np.clip(strength, 0.05, 1.0))
-            offset *= np.minimum(1, limit / np.maximum(distance, 1e-12))[:, None]
-        destination = self.original[movable] + offset
-        if np.any(destination[:, 2] <= self.floor):
-            return False
-        if np.max(np.linalg.norm(destination - points[movable], axis=1)) < 0.005:
-            return False
-        before = trimesh.triangles.cross(points[faces])
+            delta = compress_protrusion(points, faces, movable, before, center, radius, strength, delta)
+        if not add and hardness and center is not None:
+            radial = np.linalg.norm(points[movable] - center, axis=1) / radius
+            t = np.clip((radial - hardness) / max(1e-6, 1 - hardness), 0, 1)
+            delta *= (1 - t*t*(3 - 2*t))[:, None]
+        # smooth_patch_offsets already limits each step. Repeated dabs must
+        # start at the visible surface to continue reducing a tall spike.
+        destination = points[movable] + delta
+        if self.floor is not None:
+            destination[:, 2] = np.maximum(destination[:, 2], (self.floor + points[movable, 2]) / 2)
+        if add:
+            self._limit_add_clearance(movable, points, destination)
         local_indices = np.searchsorted(ids, faces)
-        local_points = points[ids]
-        local_points[np.searchsorted(ids, movable)] = destination
-        after = trimesh.triangles.cross(local_points[local_indices])
-        if folded_smooth_faces(before, after, smooth_brush_axis(before) if shrink or flatten else None).any():
+        local_points = points[ids].copy()
+        local_movable = np.searchsorted(ids, movable)
+        axis = smooth_brush_axis(before) if shrink or flatten else None
+        fitted = False
+        if center is not None and not (add or flatten):
+            if self._smooth_anchor is None or np.linalg.norm(center - self._smooth_anchor) > radius * 0.65:
+                self._smooth_anchor = np.array(center)
+                self._smooth_passes = 0
+            self._smooth_passes += float(np.clip(strength, 0.05, 1.0))
+            sheet = smooth_brush_axis(before)
+            if self._smooth_passes >= (2 if polish else 4) and sheet is not None:
+                steep = before @ sheet < 0.5 * np.linalg.norm(before, axis=1)
+                if steep.any():
+                    # Solve the equilibrium of neighbor averaging with a fixed
+                    # perimeter. This redistributes folded interior vertices in
+                    # all three dimensions, including along the surface.
+                    edges = sculpt_edges(local_indices, len(ids))
+                    rows, cols = np.vstack((edges, edges[:, ::-1])).T
+                    free = np.zeros(len(ids), dtype=bool)
+                    free[local_movable] = True
+                    if free.any() and (~free).any():
+                        A = coo_matrix((np.ones(len(rows)), (rows, cols)), shape=(len(ids), len(ids))).tocsr()
+                        lap = diags(np.bincount(rows, minlength=len(ids)).astype(float)) - A
+                        xyz = spsolve(lap[free][:, free].tocsc(), A[free][:, ~free] @ local_points[~free])
+                        trial = np.array(local_points)
+                        trial[local_movable] = xyz
+                        orient = trimesh.triangles.cross(trial[local_indices]) @ sheet
+                        if (np.all(orient > 1e-10) and np.isfinite(xyz).all()
+                                and np.max(np.linalg.norm(xyz - points[movable], axis=1)) <= radius
+                                and (self.floor is None or xyz[:, 2].min() >= self.floor)):
+                            safe = self._checked_smooth_destination(selected, movable, xyz) if check_smooth_collision else xyz
+                            if np.array_equal(safe, xyz):
+                                destination = xyz
+                                fitted = True
+        for _ in range(8 if add else 12):
+            local_points[local_movable] = destination
+            after = trimesh.triangles.cross(local_points[local_indices])
+            folded = folded_smooth_faces(before, after, axis)
+            if fitted or not folded.any():
+                break
+            affected = np.isin(movable, faces[folded])
+            destination[affected] = (destination[affected] + points[movable[affected]]) / 2
+        else:
             return False
+        if np.max(np.linalg.norm(destination - points[movable], axis=1)) < 0.003:
+            return False
+        if not add and not fitted and check_smooth_collision:
+            # The collision limiter can shorten just one corner and thereby
+            # fold its triangle. Pin those corners, then verify the remaining
+            # motion instead of dropping the entire dab.
+            pinned = np.zeros(len(movable), dtype=bool)
+            for _ in range(6):
+                destination = self._checked_smooth_destination(selected, movable, destination)
+                if np.max(np.linalg.norm(destination - points[movable], axis=1)) < 0.003:
+                    return False
+                local_points[local_movable] = destination
+                after = trimesh.triangles.cross(local_points[local_indices])
+                folded = folded_smooth_faces(before, after, axis)
+                if not folded.any():
+                    break
+                pinned |= np.isin(movable, faces[folded])
+                destination[pinned] = points[movable[pinned]]
+            else:
+                return False
         points[movable] = destination
-        self.offset_bound = max(self.offset_bound, float(np.linalg.norm(offset, axis=1).max()))
-        change = after - before
-        for corner in faces.T:
-            np.add.at(self.normal_sums, corner, change)
-        self._refresh_normals(ids)
+        self.all_dabs_checked &= not add
+        self.offset_bound = max(self.offset_bound, float(np.linalg.norm(destination - self.original[movable], axis=1).max()))
+        self.affected_faces = selected
+        if self.surface is not None:
+            self.normal_sums[ids] += sum_sculpt_normals(local_indices, after - before, len(ids))
+            self._refresh_normals(ids)
         return True

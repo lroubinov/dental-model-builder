@@ -69,8 +69,8 @@ def complete_cavity_opening(parts, bottom):
     return loops[0], 1
 
 
-def verify_exported_opening(mesh):
-    """Verify that the STL's lowest faces still form one open annulus."""
+def hollow_base_contours(mesh):
+    """Return the outer and inner contours of the lowest annular faces."""
     vertices = np.asarray(mesh.vertices)
     faces = np.asarray(mesh.faces)
     on_base = np.abs(vertices[:, 2] - mesh.bounds[0, 2]) <= 1e-5
@@ -82,8 +82,13 @@ def verify_exported_opening(mesh):
         outer, inner = sorted((Polygon(vertices[loop, :2]) for loop in loops),
                               key=lambda polygon: polygon.area, reverse=True)
         if outer.is_valid and inner.is_valid and outer.contains_properly(inner):
-            return
+            return outer, inner
     raise HollowOpeningError("The printable STL does not have one continuous opening at the bottom.")
+
+
+def verify_exported_opening(mesh):
+    """Verify that the STL's lowest faces still form one open annulus."""
+    hollow_base_contours(mesh)
 
 
 def build_hollow(source, *, seam_height=1.02, thickness=3.0):

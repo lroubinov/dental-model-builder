@@ -126,12 +126,46 @@ def validate_final_stl(source, model_type=None):
 
 def validate_final_mesh(mesh, model_type=None):
     if not mesh.is_volume or mesh.body_count != 1:
-        raise ValueError("The saved STL is not one closed volume.")
+        import numpy as np
+
+        counts = np.bincount(mesh.edges_unique_inverse)
+        raise ValueError(
+            "The saved STL is not one closed volume. "
+            f"After reopening: {mesh.body_count} connected components, "
+            f"{np.count_nonzero(counts == 1)} open edges, "
+            f"{np.count_nonzero(counts > 2)} edges shared by more than two triangles. "
+            f"Consistent triangle orientation: {'yes' if mesh.is_winding_consistent else 'no'}."
+        )
     if model_type == "Hollow":
         from experiments.approved_base_hollow import verify_exported_opening
 
         verify_exported_opening(mesh)
     return mesh
+
+
+def repair_isolated_stl_edge(source, model_type=None):
+    """Rebuild the four faces around one short edge in a single closed shell."""
+    from io import BytesIO
+
+    import numpy as np
+    import trimesh
+    from .printable_edit import delete_and_fill_scan
+
+    mesh = trimesh.load_mesh(BytesIO(source), file_type="stl")
+    counts = np.bincount(mesh.edges_unique_inverse)
+    bad = np.flatnonzero(counts != 2)
+    if len(bad) != 1 or counts[bad[0]] != 4 or mesh.body_count != 1 or not mesh.is_winding_consistent:
+        return None
+    a, b = mesh.vertices[mesh.edges_unique[bad[0]]]
+    if np.linalg.norm(a - b) > .2 or min(a[2], b[2]) <= mesh.bounds[0, 2] + .05:
+        return None
+    selected = np.flatnonzero((mesh.edges_unique_inverse.reshape(-1, 3) == bad[0]).any(axis=1))
+    repaired = delete_and_fill_scan(mesh, selected)
+    data = repaired.export(file_type="stl")
+    reopened = validate_final_stl(BytesIO(data), model_type)
+    if np.allclose(mesh.bounds, reopened.bounds, rtol=0, atol=1e-5):
+        return data, reopened
+    return None
 
 
 class Catalog:

@@ -589,28 +589,40 @@ def _build_batch(sources, settings, result, progress, cancelled, gpu_worker, exe
                 model = pipeline.run(source, build_settings, prepared_scan=prepared, tooth_recognition=recognition)
             if model.report is None or not model.report.watertight or model.report.components != 1:
                 raise ModelBuildError("The final mesh failed closure or connectivity validation.")
-            update("Saving validated STL", 97)
             baseline = getattr(model, "engraving_source", None)
             item.review = model.review_required or (baseline is not None and not settings.batch_review_exceptions_only)
+            upright = False
+            if settings.standing_print:
+                from .print_support import apply_standing_to_result
+
+                update("Building standing print base", 96)
+                upright = apply_standing_to_result(model, settings, scan_details(path)[0])
+                item.review |= model.review_required
+                if upright:
+                    item.model_type = model.final_mesh.metadata["model_type"]
+                    baseline = None
+            final_mesh = model.final_mesh
             item.notes = list(model.warnings)
             if settings.engrave_name and not model.final_mesh.metadata.get("engraved_name"):
                 item.review = True
                 if not any(note.startswith("Name engraving could not be applied safely.") for note in item.notes):
                     item.notes.append("Name engraving could not be applied safely. The model has no engraving.")
-            item.engraving_geometry = engraving_geometry(model.final_mesh)
+            item.engraving_geometry = engraving_geometry(final_mesh)
             item.diagnostics = getattr(model, "diagnostics", [])
             subfolder = folder / ("review" if item.review else "ready")
             subfolder.mkdir(exist_ok=True)
-            output = subfolder / f"{path.stem}_{suffix}.stl"
+            label = f"{suffix}_upright" if upright else suffix
+            output = subfolder / f"{path.stem}_{label}.stl"
             number = 2
             while output.exists():
-                output = subfolder / f"{path.stem}_{suffix}_{number}.stl"
+                output = subfolder / f"{path.stem}_{label}_{number}.stl"
                 number += 1
             temporary = output.with_name(f".{output.stem}.tmp.stl")
             try:
-                pipeline.export(model.final_mesh, temporary)
+                update("Saving validated STL", 97)
+                pipeline.export(final_mesh, temporary)
                 update("Checking saved STL", 98)
-                validate_final_stl(temporary, settings.model_type)
+                validate_final_stl(temporary, item.model_type)
                 temporary.replace(output)
             finally:
                 temporary.unlink(missing_ok=True)

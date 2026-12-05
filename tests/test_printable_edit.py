@@ -31,6 +31,20 @@ def test_marked_hollow_cut_is_capped_without_closing_its_base():
     verify_exported_opening(result)
 
 
+def test_loaded_scan_delete_and_fill_keeps_the_original_openings():
+    mesh, selected, peak = bumped_hollow()
+    top_and_wall = mesh.triangles_center[:, 2] > mesh.bounds[0, 2] + 1e-6
+    scan = trimesh.Trimesh(mesh.vertices, mesh.faces[top_and_wall], process=False)
+    selected = np.searchsorted(np.flatnonzero(top_and_wall), selected)
+    old_boundary = scan.vertices[printable_edit._boundary_edges(scan)].reshape(-1, 3)
+    result = printable_edit.delete_and_fill_scan(scan, selected)
+    assert result.body_count == 1 and not result.is_watertight
+    assert cKDTree(result.vertices).query(peak)[0] > 0.1
+    remaining = result.vertices[printable_edit._boundary_edges(result)].reshape(-1, 3)
+    assert len(remaining) == len(old_boundary)
+    assert cKDTree(remaining).query(old_boundary)[0].max() < 1e-5
+
+
 def test_delete_only_preserves_other_faces_and_fills_one_opening_at_a_time():
     mesh, marked, _ = bumped_hollow()
     mesh.metadata["model_type"] = "Hollow"
@@ -79,6 +93,25 @@ def test_find_and_fill_repairs_two_openings_touching_at_one_vertex():
     assert np.isclose(exported.volume, mesh.volume)
     assert not draft.is_watertight
     verify_exported_opening(exported)
+
+
+def test_find_and_fill_discards_a_tiny_sheet_touching_the_selected_hole():
+    mesh = trimesh.creation.annulus(r_min=3, r_max=5, height=3, sections=24).subdivide()
+    top = (mesh.vertices[mesh.faces, 2] == mesh.bounds[1, 2]).all(axis=1)
+    face_id = np.flatnonzero(top)[0]
+    vertex = mesh.faces[face_id, 0]
+    point = mesh.vertices[vertex]
+    start = len(mesh.vertices)
+    draft = trimesh.Trimesh(np.vstack((mesh.vertices, point + [[0, 0, 0.10], [0.10, 0, 0.10]])),
+                           np.vstack((np.delete(mesh.faces, face_id, axis=0), [vertex, start, start + 1])),
+                           process=False, metadata={"model_type": "Hollow", "printable_open_draft": True})
+    groups = printable_edit.find_touching_holes(draft)
+    assert len(groups) == 1 and len(groups[0]) == 2
+    result = printable_edit.fill_selected_openings(draft, groups, hollow=True)
+    assert result.metadata["hole_fill_scrap_faces"] == 1
+    assert result.is_volume and result.body_count == 1
+    assert np.isclose(result.volume, mesh.volume)
+    verify_exported_opening(result)
 
 
 def test_touching_openings_can_be_joined_when_individual_closure_fails(monkeypatch):
@@ -206,6 +239,22 @@ def test_hollow_smoothing_moves_only_the_inside_of_the_selection():
     verify_exported_opening(result)
 
 
+def test_repeated_regular_smooth_levels_a_one_mm_spike():
+    mesh, marked, _ = bumped_hollow()
+    mesh.vertices[-1, 2] += 0.82
+    brush = printable_edit.LiveSmoothBrush(mesh)
+    for _ in range(30):
+        if not brush.dab(marked, 0.5, 3.0):
+            break
+    points = brush.surface.points.copy()
+    assert abs(points[-1, 2] - (mesh.vertices[-1, 2] - 1.0)) < 0.02
+    np.testing.assert_array_equal(points[:-1], mesh.vertices[:-1])
+    saved = printable_edit.edit_printable(mesh, marked, smooth=True, hollow=True,
+                                          smoothed_vertices=points, preserve_stroke=True,
+                                          checked_live=brush.all_dabs_checked, interactive=True)
+    np.testing.assert_array_equal(saved.vertices, points)
+
+
 def test_live_dab_changes_preview_before_commit_and_preserves_hollow():
     mesh, marked, peak = bumped_hollow()
     brush = printable_edit.LiveSmoothBrush(mesh)
@@ -217,6 +266,216 @@ def test_live_dab_changes_preview_before_commit_and_preserves_hollow():
     result = printable_edit.edit_printable(mesh, marked, smooth=True, hollow=True, smoothed_vertices=points)
     assert np.max(cKDTree(result.vertices).query(points)[0]) < 1e-5
     verify_exported_opening(result)
+
+
+@pytest.mark.parametrize("mode", ["smooth", "shrink", "flatten"])
+@pytest.mark.parametrize("scan", [False, True])
+def test_checked_smoothing_worker_commits_exact_displayed_points(mode, scan, monkeypatch):
+    from dental_model_builder.gui import PrintableEditWorker, MeshReport
+
+    mesh, marked, _ = bumped_hollow()
+    brush = printable_edit.LiveSmoothBrush(mesh, scan_surface=scan)
+    center = np.asarray(mesh.vertices)[np.asarray(mesh.faces)[marked]].mean(axis=(0, 1))
+    assert brush.dab(marked, 0.8, 3., shrink=mode == "shrink", flatten=mode == "flatten", center=center)
+    assert brush.all_dabs_checked
+    displayed = brush.surface.points.copy()
+    monkeypatch.setattr(printable_edit, "validate_added_volume",
+                        lambda *args: pytest.fail("reapplied smoothing limits after release"))
+    worker = PrintableEditWorker(mesh, marked, True, smoothed_vertices=displayed,
+                                 operation="scan_sculpt" if scan else None,
+                                 scan_fixed_vertices=brush.open_rim, checked_live=brush.all_dabs_checked,
+                                 original_report=None if scan else MeshReport.from_mesh(mesh))
+    results = []
+    worker.complete.connect(lambda model, report, preview: results.append(model))
+    worker.run()
+    assert len(results) == 1
+    np.testing.assert_array_equal(results[0].vertices, displayed)
+
+
+def test_valid_live_shrink_preserves_the_visible_stroke():
+    mesh, marked, _ = bumped_hollow()
+    brush = printable_edit.LiveSmoothBrush(mesh)
+    assert brush.dab(marked, 0.7, 3.0, shrink=True)
+    points = brush.surface.points.copy()
+    result = printable_edit.edit_printable(
+        mesh, marked, smooth=True, hollow=True, shrink_smooth=True,
+        smoothed_vertices=points, preserve_stroke=True,
+    )
+    assert len(result.faces) == len(mesh.faces)
+    assert max(cKDTree(result.vertices).query(points)[0]) < 1e-5
+    verify_exported_opening(result)
+
+
+def test_remove_printable_islands_keeps_main_surface_and_its_open_edges():
+    main = trimesh.creation.box([5, 5, 5])
+    main.update_faces(np.arange(1, len(main.faces)))
+    island = trimesh.creation.box([1, 1, 1]).apply_translation([10., 0., 0.])
+    draft = trimesh.util.concatenate((main, island))
+    draft.metadata["printable_open_draft"] = True
+    cleaned = printable_edit.remove_printable_islands(draft)
+    assert cleaned.body_count == 1 and cleaned.metadata["removed_islands"] == 1
+    assert cleaned.metadata["printable_open_draft"]
+    assert len(cleaned.faces) == len(main.faces)
+    assert printable_edit.find_printable_holes(cleaned)[0][0].size == 3
+
+
+def test_material_edits_survive_a_new_cut_on_the_same_scan():
+    from dental_model_builder.manifold_mesh import as_manifold
+
+    tooth = trimesh.creation.box([6., 6., 8.])
+    bracket = trimesh.creation.box([2., 2., 1.]).apply_translation([0, 0, 4.25])
+    original = trimesh.boolean.union((tooth, bracket), engine="manifold")
+    trimmed_tooth = trimesh.creation.box([6., 6., 7.]).apply_translation([0, 0, 0.5])
+    rebuilt = trimesh.boolean.union((trimmed_tooth, bracket), engine="manifold")
+    result = printable_edit.carry_printable_edits(original, tooth, rebuilt)
+    assert result.is_volume and result.body_count == 1
+    assert result.volume == pytest.approx(trimmed_tooth.volume)
+    np.testing.assert_allclose(result.bounds, trimmed_tooth.bounds)
+    assert (as_manifold(result) ^ as_manifold(bracket)).volume() == pytest.approx(1., abs=1e-5)
+
+
+def test_loaded_scan_allows_bracket_replacement_smooth_and_add_with_open_rim():
+    mesh = trimesh.creation.box([6, 6, 2])
+    for _ in range(4):
+        mesh = mesh.subdivide()
+    mesh.update_faces(mesh.triangles_center[:, 2] > -0.999)
+    mesh.remove_unreferenced_vertices()
+    points = mesh.vertices.copy()
+    top = points[:, 2] == 1.
+    points[top, 2] += 0.65 * np.exp(-np.linalg.norm(points[top, :2], axis=1)**2 / 0.32)
+    mesh.vertices = points
+    rim = printable_edit._boundary_edges(mesh)
+    centers = mesh.triangles_center
+    selected = np.flatnonzero((centers[:, 2] >= 1.) & (np.linalg.norm(centers[:, :2], axis=1) < 1.25))
+    repaired = printable_edit.edit_scan_surface(mesh, selected)
+    assert repaired.bounds[1, 2] < mesh.bounds[1, 2] - 0.4
+    for add in (False, True):
+        brush = printable_edit.LiveSmoothBrush(mesh, scan_surface=True)
+        assert brush.dab(selected, 0.8, 1.4, add=add, center=np.array([0., 0., 1.5]))
+        edited = printable_edit.edit_scan_surface(mesh, brush.affected_faces, smoothed_vertices=brush.surface.points)
+        np.testing.assert_allclose(edited.vertices, brush.surface.points)
+        np.testing.assert_array_equal(printable_edit._boundary_edges(edited), rim)
+        np.testing.assert_array_equal(edited.vertices[np.unique(rim)], mesh.vertices[np.unique(rim)])
+
+
+def test_volume_brush_moves_shared_wall_vertices_and_keeps_the_flat_bottom():
+    mesh = printable_edit.refine_printable_for_editing(trimesh.creation.box([8, 8, 8]), max_edge_mm=1.2)
+    face = np.argmin(np.linalg.norm(mesh.triangles_center - [4., 0., -3.5], axis=1))
+    center = mesh.triangles_center[face]
+    brush = printable_edit.LiveSmoothBrush(mesh)
+    assert brush.dab(np.array([face]), 0.8, 0.8, add=True, center=center)
+    assert len(brush.affected_faces) > 1
+    at_floor = mesh.vertices[:, 2] == mesh.bounds[0, 2]
+    assert np.array_equal(brush.surface.points[at_floor], mesh.vertices[at_floor])
+    edited = printable_edit.edit_printable(mesh, brush.affected_faces, smooth=True,
+                                          smoothed_vertices=brush.surface.points.copy(),
+                                          add_volume=True, shrink_smooth=True)
+    assert edited.is_volume and edited.body_count == 1
+    assert edited.volume > mesh.volume
+
+
+def test_add_commit_does_not_reduce_the_whole_stroke_when_one_vertex_collides(monkeypatch):
+    mesh = trimesh.creation.icosphere(subdivisions=1)
+    points = mesh.vertices.copy()
+    points[[0, 10], 0] += 0.2
+    candidate = trimesh.Trimesh(points, mesh.faces, process=False)
+
+    def validate(trial, _marked, *, reduce, report_contacts):
+        assert not reduce and report_contacts
+        if trial.vertices[0, 0] - mesh.vertices[0, 0] > 0.15:
+            raise printable_edit.SmoothCollisionError("local collision", (0, 1, 2))
+        return trial, 0
+
+    monkeypatch.setattr(printable_edit, "finish_shrink_smooth", validate)
+    result, reduced = printable_edit.validate_added_volume(mesh, candidate, np.ones(len(mesh.faces), dtype=bool))
+    assert reduced == 1
+    assert result.vertices[0, 0] - mesh.vertices[0, 0] == pytest.approx(0.11)
+    assert np.array_equal(points[1:], result.vertices[1:])
+
+
+def test_draw_on_a_rough_scan_commits_the_visible_stroke():
+    size = 45
+    x, y = np.meshgrid(np.linspace(-4, 4, size), np.linspace(-4, 4, size))
+    z = 0.10 * np.cos(19 * x) * np.cos(17 * y) + 0.05 * np.cos(31 * x + 15 * y)
+    vertices = np.column_stack((x.ravel(), y.ravel(), z.ravel()))
+    ids = np.arange(size**2).reshape(size, size)
+    a, b = ids[:-1, :-1].ravel(), ids[:-1, 1:].ravel()
+    c, d = ids[1:, :-1].ravel(), ids[1:, 1:].ravel()
+    faces = np.vstack((np.column_stack((a, b, d)), np.column_stack((a, d, c))))
+    scan = trimesh.Trimesh(vertices, faces, process=False)
+    selected = np.flatnonzero(np.linalg.norm(scan.triangles_center[:, :2], axis=1) < 2.2)
+    brush = printable_edit.LiveSmoothBrush(scan, scan_surface=True)
+    for _ in range(10):
+        brush.dab(selected, 0.8, 2., add=True, center=brush.surface.points[size**2 // 2].copy())
+    preview = np.asarray(brush.surface.points).copy()
+    displacement = preview - vertices
+    assert displacement[:, 2].max() > 1.0
+    assert np.linalg.norm(displacement[:, :2], axis=1).max() < 0.03
+    result = printable_edit.edit_scan_surface(scan, selected, smoothed_vertices=preview)
+    np.testing.assert_array_equal(result.vertices, preview)
+    np.testing.assert_array_equal(printable_edit._boundary_edges(result), printable_edit._boundary_edges(scan))
+
+
+def test_draw_builds_on_convex_crowns_and_scales_with_radius():
+    axis = np.array([0., 0., 1.])
+    grid = np.linspace(-1., 1., 31)
+    x, y = np.meshgrid(grid, grid)
+    xy = np.column_stack((x.ravel(), y.ravel()))
+    xy = xy[np.linalg.norm(xy, axis=1) <= 1.]
+    center = np.argmin(np.linalg.norm(xy, axis=1))
+    for radius in (1., 3., 5.):
+        for curvature in (0., -0.1):
+            footprint = xy * radius
+            z = curvature * np.sum(footprint**2, axis=1)
+            offsets = printable_edit.LiveSmoothBrush._draw_offsets(
+                np.column_stack((footprint, z)), axis, radius, 0.7)
+            np.testing.assert_allclose(offsets[center], 0.06 * radius * 0.7 * axis)
+
+
+def test_draw_fills_broad_depression_without_raising_a_ring():
+    x, y = np.meshgrid(np.linspace(-3, 3, 61), np.linspace(-3, 3, 61))
+    radial = np.hypot(x, y).ravel()
+    vertices = np.column_stack((x.ravel(), y.ravel(), -0.65 * np.exp(-(radial / 0.65)**4)))
+    i = np.arange(x.size).reshape(x.shape)[:-1, :-1].ravel()
+    n = x.shape[1]
+    faces = np.vstack((np.c_[i, i+1, i+n], np.c_[i+1, i+n+1, i+n]))
+    mesh = trimesh.Trimesh(vertices, faces, process=False)
+    brush = printable_edit.LiveSmoothBrush(mesh, scan_surface=True)
+    selected = np.flatnonzero(np.linalg.norm(mesh.triangles_center[:, :2], axis=1) < 2.)
+    centre = np.argmin(radial)
+    for _ in range(6):
+        assert brush.dab(selected, 0.8, 2., add=True, center=brush.surface.points[centre].copy())
+    heights = brush.surface.points[:, 2]
+    assert heights[centre] >= np.median(heights[np.abs(radial - 0.9) < 0.06])
+    np.testing.assert_array_equal(brush.surface.points[radial > 2.2], vertices[radial > 2.2])
+
+
+def test_live_add_stops_before_a_neighbor_and_commits_the_visible_volume():
+    from shapely.geometry import Polygon
+
+    shape = Polygon([(-3, -3), (3, -3), (3, 3), (0.15, 3), (0.15, -2), (-0.15, -2),
+                     (-0.15, 3), (-3, 3)])
+    mesh = printable_edit.refine_printable_for_editing(
+        trimesh.creation.extrude_polygon(shape, 3, engine="earcut"), max_edge_mm=0.45,
+    )
+    centers = mesh.triangles_center
+    center = np.array([-0.15, 1.4, 1.5])
+    selected = np.flatnonzero(np.isclose(centers[:, 0], -0.15) & (np.linalg.norm(centers - center, axis=1) < 0.8))
+    wall = np.isclose(mesh.vertices[:, 0], -0.15)
+    opposite = np.isclose(mesh.vertices[:, 0], 0.15)
+    brush = printable_edit.LiveSmoothBrush(mesh)
+    affected = set()
+    for _ in range(12):
+        if brush.dab(selected, 1., 0.9, add=True, center=center):
+            affected.update(brush.affected_faces)
+    assert brush.add_clearance_limited
+    points = brush.surface.points.copy()
+    assert 0.06 < points[wall, 0].max() <= 0.12501
+    np.testing.assert_array_equal(points[opposite], mesh.vertices[opposite])
+    result = printable_edit.edit_printable(mesh, sorted(affected), smooth=True,
+                                          smoothed_vertices=points, add_volume=True)
+    assert result.is_volume and result.volume > mesh.volume
+    assert cKDTree(result.vertices).query(points)[0].max() < 1e-5
 
 
 def test_dense_wall_removal_and_flatten_preserve_surrounding_surface():

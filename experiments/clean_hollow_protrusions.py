@@ -52,13 +52,11 @@ def prism(polygon, low, high):
 
 
 def subtract_cleanup(source, cutters):
-    from manifold3d import Manifold, Mesh64, OpType
+    from manifold3d import Manifold, OpType
+    from dental_model_builder.manifold_mesh import mesh64_from_mesh
 
     def solid(mesh):
-        return Manifold(Mesh64(
-            vert_properties=np.ascontiguousarray(mesh.vertices, dtype=np.float64),
-            tri_verts=np.ascontiguousarray(mesh.faces, dtype=np.uint64),
-        ))
+        return Manifold(mesh64_from_mesh(mesh))
 
     cut = Manifold.batch_boolean([solid(source), *map(solid, cutters)], OpType.Subtract)
     # Simplify at a tolerance above STL coordinate quantization to prevent

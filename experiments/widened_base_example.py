@@ -3,23 +3,13 @@
 from io import BytesIO
 from pathlib import Path
 
-from manifold3d import Manifold, Mesh64
 import numpy as np
 from shapely import constrained_delaunay_triangles, get_parts, make_valid, shortest_line, union_all
 from shapely.geometry import Polygon, box
 import trimesh
 
 from dental_model_builder.pipeline import _boundary_loops
-
-
-def as_manifold(mesh):
-    solid = Manifold(Mesh64(
-        vert_properties=np.ascontiguousarray(mesh.vertices, dtype=np.float64),
-        tri_verts=np.ascontiguousarray(mesh.faces, dtype=np.uint64),
-    ))
-    if solid.is_empty():
-        raise ValueError(f"Could not construct a volume: {solid.status()}")
-    return solid
+from dental_model_builder.manifold_mesh import as_manifold
 
 
 def base_volume(outline, bottom, join_height, drop):

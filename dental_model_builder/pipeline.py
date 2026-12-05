@@ -68,6 +68,12 @@ class ModelSettings:
     gingival_margin_auto: bool = False
     auto_approve_verified_cut: bool = False
     batch_review_exceptions_only: bool = False
+    standing_print: bool = False
+    standing_tilt_deg: float = 12.0
+    standing_foot_depth_mm: float = 10.0
+    standing_bar_height_mm: float = 4.0
+    standing_bar_thickness_mm: float = 4.0
+    standing_engrave_foot: bool = False
     tooth_gpu: bool = False
     allow_thinner_wall: bool = False
     tooth_gpu_face_limit: int = DEFAULT_TOOTH_FACE_LIMIT
@@ -90,6 +96,11 @@ class ModelSettings:
         return self.tooth_gpu_face_limit if self.tooth_gpu else DEFAULT_TOOTH_FACE_LIMIT
 
     def validate(self) -> None:
+        if self.standing_print and not (0 <= self.standing_tilt_deg <= 45
+                                        and 4 <= self.standing_foot_depth_mm <= 24
+                                        and 1 <= self.standing_bar_height_mm <= 15
+                                        and 1.5 <= self.standing_bar_thickness_mm <= 15):
+            raise ModelBuildError("Check the standing base angle, foot depth and rear bar dimensions.")
         if self.engrave_name and not (np.isfinite(self.engraving_depth_mm) and self.engraving_depth_mm > 0):
             raise ModelBuildError("Engraving depth must be a positive, finite number of millimeters.")
         if self.engrave_name and self.engraving_height_mm is not None and not 1.05 <= self.engraving_height_mm <= 100.0:
@@ -181,6 +192,7 @@ class PipelineResult:
     margin_edit_prepared: tuple[trimesh.Trimesh, trimesh.Trimesh] | None = None
     margin_edit_cache: ToothTrimCache | None = None
     build_settings: ModelSettings | None = None
+    unedited_printable: trimesh.Trimesh | None = None
 
     @property
     def final_mesh(self) -> trimesh.Trimesh:
@@ -2539,7 +2551,12 @@ class DentalModelPipeline:
                         for margin in (5.0, 4.5, 6.0)
                     )
             trim_cache = ToothTrimCache()
-            preferred = previous_cut.margin_edit_attempt if previous_cut is not None else None
+            preferred = None
+            if previous_cut is not None:
+                previous_settings = previous_cut.margin_edit_settings
+                if (settings.gingival_margin_auto, settings.gingival_margin_mm) == (
+                        previous_settings.gingival_margin_auto, previous_settings.gingival_margin_mm):
+                    preferred = previous_cut.margin_edit_attempt
             if preferred is not None:
                 attempt = replace(settings, gingival_margin_auto=preferred.automatic_margin,
                                   gingival_margin_mm=preferred.margin_mm)

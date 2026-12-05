@@ -8,9 +8,9 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 import trimesh
 
-from .printable_edit import find_printable_holes, flat_fill_cut_rim
+from .printable_edit import find_printable_holes, flat_fill_cut_rim, printable_edit_at_stl_precision
+from .manifold_mesh import as_manifold
 from experiments.approved_base_hollow import verify_exported_opening
-from experiments.widened_base_example import as_manifold
 
 
 def load_crown(path):
@@ -103,24 +103,46 @@ def remove_crown(base, index):
         overlap = trimesh.Trimesh(patch["vertices"], patch["faces"], process=False)
     from manifold3d import Manifold
 
-    low, high = crown.bounds + np.array([[-0.30], [0.30]])
-    for other_index, payload in enumerate(teeth):
-        if index == other_index:
+    neighbors = [stored_crown(payload).bounds for other_index, payload in enumerate(teeth) if other_index != index]
+    # The current model has already been rounded to STL precision, while
+    # the saved gum has not. Booleans must treat their coincident walls as
+    # equal before triangulating, or the STL weld merges thin slivers.
+    spacing = float(np.spacing(np.float32(np.abs(base.bounds).max())))
+    tolerance = max(5e-7, 2 * spacing)
+    current = as_manifold(base).set_tolerance(tolerance)
+    saved_gum = as_manifold(overlap).set_tolerance(tolerance)
+    attempted = False
+    # The saved gum extends 1 mm around the crown. Clip it to the same
+    # window as the removal so it cannot overlap retained neighboring faces.
+    # Move the seam locally if STL precision collapses a sliver at one plane.
+    for padding in (0.30, 0.48, 0.68, 0.86):
+        low, high = crown.bounds + np.array([[-padding], [padding]])
+        if any(np.all(bounds[0] < high) and np.all(bounds[1] > low) for bounds in neighbors):
             continue
-        other = stored_crown(payload)
-        if np.all(other.bounds[0] < high) and np.all(other.bounds[1] > low):
-            raise ValueError("Another added tooth overlaps this repair area. Undo the newer attachment first.")
-    solid = (as_manifold(base) - Manifold.cube(high - low).translate(low)) + as_manifold(overlap)
-    raw = solid.simplify(1e-5).to_mesh64()
-    result = trimesh.Trimesh(raw.vert_properties[:, :3].astype(np.float32), raw.tri_verts)
-    if not result.is_volume or result.body_count != 1 or not np.isclose(result.bounds[0, 2], base.bounds[0, 2], atol=1e-5):
-        raise ValueError("The tooth could not be removed while restoring the original gum surface.")
-    if base.metadata.get("model_type") == "Hollow":
-        verify_exported_opening(result)
-    result.metadata.update(base.metadata)
-    del teeth[index], overlaps[index]
-    result.metadata.update(attached_crowns=teeth, crown_overlaps=overlaps)
-    return result
+        attempted = True
+        window = Manifold.cube(high - low).translate(low).set_tolerance(tolerance)
+        donor = saved_gum ^ window
+        if donor.is_empty():
+            continue
+        solid = ((current - window) + donor).set_tolerance(tolerance)
+        raw = solid.to_mesh64()
+        candidate = trimesh.Trimesh(raw.vert_properties[:, :3], raw.tri_verts, process=False)
+        result = printable_edit_at_stl_precision(candidate, closed=True)
+        if (not result.is_volume or result.body_count != 1
+                or not np.isclose(result.bounds[0, 2], base.bounds[0, 2], rtol=0., atol=1e-5)):
+            continue
+        if base.metadata.get("model_type") == "Hollow":
+            try:
+                verify_exported_opening(result)
+            except ValueError:
+                continue
+        result.metadata.update(base.metadata)
+        del teeth[index], overlaps[index]
+        result.metadata.update(attached_crowns=teeth, crown_overlaps=overlaps)
+        return result
+    if not attempted:
+        raise ValueError("Another added tooth overlaps this repair area. Undo the newer attachment first.")
+    raise ValueError("The saved gum patch could not be joined as one closed surface at STL precision.")
 
 
 def restore_crowns(base, crowns):
