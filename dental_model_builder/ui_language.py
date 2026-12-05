@@ -189,6 +189,7 @@ _english_to_hebrew = {
     'Choose tooth': 'בחר שן',
     'Upper': 'עליונה',
     'Lower': 'תחתונה',
+    'Choose jaw': 'בחר לסת',
     'Upper jaw': 'לסת עליונה',
     'Lower jaw': 'לסת תחתונה',
     'Full pair': 'כל הזוג',

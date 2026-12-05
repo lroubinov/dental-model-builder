@@ -29,6 +29,8 @@ _width, _height, _padding = 116, 126, 12
 
 
 class ViewCube(QObject):
+    overlay_bottom = _padding + _height
+
     def __init__(self, plotter, home):
         super().__init__(plotter.interactor)
         self.plotter = plotter

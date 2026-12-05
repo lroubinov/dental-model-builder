@@ -21,7 +21,7 @@ from tempfile import TemporaryDirectory, mkdtemp
 import numpy as np
 import pyvista as pv
 import trimesh
-from PySide6.QtCore import QEvent, QItemSelectionModel, QLibraryInfo, QLockFile, QObject, QPoint, QPointF, QSettings, QSignalBlocker, QThread, QTimer, QTranslator, Qt, QUrl, Signal, Slot
+from PySide6.QtCore import QEvent, QItemSelectionModel, QLibraryInfo, QLockFile, QObject, QPoint, QPointF, QRect, QSettings, QSignalBlocker, QThread, QTimer, QTranslator, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QBrush, QCloseEvent, QColor, QDesktopServices, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
@@ -291,10 +291,11 @@ class FloatingPanelHandle(QLabel):
         cursor = event.globalPosition().toPoint()
         if self.offset is not None and (cursor - self.start).manhattanLength() >= QApplication.startDragDistance():
             window = self.panel.parentWidget()
-            edge = window.mesh_tools_dock.mapToGlobal(QPoint()).x()
-            viewport = window.plotter.interactor
-            top = viewport.mapToGlobal(QPoint()).y()
-            if abs(self.panel.frameGeometry().right() - edge) <= 28 and top <= cursor.y() <= top + viewport.height():
+            viewport, strip_on_right, edge = window._viewport_edge()
+            panel_bounds = self.panel.frameGeometry()
+            facing_edge = panel_bounds.right() if strip_on_right else panel_bounds.left()
+            if (abs(facing_edge - edge) <= 28
+                    and viewport.top() <= cursor.y() <= viewport.bottom()):
                 self.panel.setProperty("side_attached", True)
                 window._schedule_side_panels()
         self.offset = None
@@ -1474,11 +1475,23 @@ class MainWindow(QMainWindow):
         self.patient_label.setWordWrap(True)
         self.unsaved_label = QLabel("UNSAVED")
         self.unsaved_label.setStyleSheet("color: #ff696e; font-weight: 700;")
+        self.unsaved_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.unsaved_label.ensurePolished()
+        width = max(self.unsaved_label.fontMetrics().horizontalAdvance(localized_label("UNSAVED", language))
+                    for language in ("en", "he"))
+        self.unsaved_label.setFixedWidth(width + 12)
+        badge_policy = QSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        badge_policy.setRetainSizeWhenHidden(True)
+        self.unsaved_label.setSizePolicy(badge_policy)
         self.unsaved_label.hide()
-        for label in (self.patient_label, self.unsaved_label, self.file_label):
+        for label in (self.patient_label, self.file_label):
             label.setAlignment(Qt.AlignmentFlag.AlignRight)
             label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            workspace_info.addWidget(label)
+        workspace_info.addWidget(self.patient_label)
+        file_row = QHBoxLayout()
+        file_row.addWidget(self.file_label, 1)
+        file_row.addWidget(self.unsaved_label)
+        workspace_info.addLayout(file_row)
         self.patient_label.hide()
         preview_layout.addWidget(workspace_header)
         edit_toolbar = QFrame()
@@ -1598,6 +1611,7 @@ class MainWindow(QMainWindow):
         self.print_support_button.clicked.connect(self._open_print_support)
         tools(self.print_support_button)
         self.reference_models = {}
+        self._model_layer_ranks = {None: 0}
         self.reference_export_meshes = {}
         self._jaw_edit_states = {}
         self._hidden_crown_previews = {}
@@ -1629,7 +1643,12 @@ class MainWindow(QMainWindow):
         self.tooth_reopen.hide()
         tools(self.reference_reopen, self.tooth_reopen)
         self.reference_opacity_rows = QWidget()
-        self.reference_panel_layout.addWidget(self.reference_opacity_rows)
+        self.reference_layer_scroll = QScrollArea(self.reference_panel)
+        self.reference_layer_scroll.setWidgetResizable(True)
+        self.reference_layer_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.reference_layer_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.reference_layer_scroll.setWidget(self.reference_opacity_rows)
+        self.reference_panel_layout.addWidget(self.reference_layer_scroll)
         contacts = mesh_tool_button("מפת מגעים", "arch_contacts")
         contacts.clicked.connect(self._show_reference_contacts)
         opening = mesh_tool_button("הדמיית פתיחת לסת", "arch_open")
@@ -1661,7 +1680,13 @@ class MainWindow(QMainWindow):
         self.articulator_hint.setStyleSheet("background: #354b57; color: white; padding: 8px; font-weight: 600;")
         self.articulator_hint.hide()
         preview_layout.addWidget(self.articulator_hint)
-        preview_layout.addWidget(self.plotter.interactor, 1)
+        viewport_row = QHBoxLayout()
+        viewport_row.setContentsMargins(0, 0, 0, 0)
+        viewport_row.setSpacing(0)
+        viewport_row.addWidget(self.plotter.interactor, 1)
+        self.mesh_tools_strip = tools_scroll
+        viewport_row.addWidget(self.mesh_tools_strip)
+        preview_layout.addLayout(viewport_row, 1)
         self.view_cube = ViewCube(self.plotter, self._home_camera)
         self.cleanup_status.setWordWrap(True)
         self.cleanup_status.setContentsMargins(10, 4, 10, 4)
@@ -1689,17 +1714,12 @@ class MainWindow(QMainWindow):
 
         root.addWidget(panel)
         root.addWidget(preview)
-        self.mesh_tools_dock = QDockWidget("כלים", self)
-        self.mesh_tools_dock.setObjectName("mesh_tools_dock")
-        self.mesh_tools_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
-        self.mesh_tools_dock.setWidget(tools_scroll)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.mesh_tools_dock)
-        tools_action = self.mesh_tools_dock.toggleViewAction()
-        tools_action.setText("Mesh tools / כלי עריכה")
-        view_menu.addAction(tools_action)
-        saved_dock = self.settings_store.value("mesh_tools_dock")
-        if saved_dock is not None:
-            self.restoreState(saved_dock)
+        tools_action = view_menu.addAction("Mesh tools / כלי עריכה")
+        tools_action.setCheckable(True)
+        tools_action.setChecked(self.settings_store.value("mesh_tools_visible", True, type=bool))
+        self.mesh_tools_strip.setVisible(tools_action.isChecked())
+        tools_action.toggled.connect(self.mesh_tools_strip.setVisible)
+        tools_action.toggled.connect(self._schedule_side_panels)
         self.reference_dock = QDockWidget(self._t('Additional models'), self)
         self.reference_dock.setObjectName("reference_models_dock")
         self.reference_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
@@ -1711,12 +1731,16 @@ class MainWindow(QMainWindow):
         self._models_panel_collapsed = False
         self.reference_dock.setFloating(True)
         self.reference_dock.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
-        self.reference_dock.setFixedWidth(300)
+        self.reference_dock.setFixedWidth(334)
         self.reference_dock.setProperty("side_attached", True)
         self.reference_panel.setStyleSheet("""
-            QWidget { background-color: #26292d; }
-            QWidget#referenceRows { border-top: 1px solid #3e4650; }
-            QWidget#referenceRows QToolButton#mesh_tool {
+            QWidget#referenceRows { background-color: #272b30; }
+            QFrame#modelLayer { background-color: #30353b; border-radius: 5px; }
+            QFrame#modelLayer[selected="true"] { background-color: #3a4651; }
+            QLabel#layerBadge { background-color: #22272c; border-radius: 4px; font-weight: 600; color: #ecf2f7; }
+            QLabel#layerName { color: #edf1f5; }
+            QLabel#layerOpacity { color: #d6dce1; }
+            QFrame#modelLayer QToolButton#mesh_tool {
                 min-width: 24px; min-height: 24px; max-width: 24px; max-height: 24px;
             }
         """)
@@ -1744,7 +1768,7 @@ class MainWindow(QMainWindow):
         self._language_labels.extend((widget, widget.text()) for widget in (
             self.color_model, self.shift_hint, self.tooth_placement_back, self.tooth_placement_cancel,
         ))
-        for scope in (self.mesh_tools_dock, self.reference_panel):
+        for scope in (self.mesh_tools_strip, self.reference_panel):
             for button in scope.findChildren(QToolButton):
                 if button.text() and button.objectName() == "mesh_tool":
                     self._language_labels.append((button, button.text()))
@@ -1788,6 +1812,7 @@ class MainWindow(QMainWindow):
         self._set_busy(self.busy)
         self._refresh_tooth_placement_hint()
         self._refresh_reference_panel()
+        self._schedule_side_panels()
 
     @Slot()
     def _choose_ui_language(self):
@@ -1978,6 +2003,9 @@ class MainWindow(QMainWindow):
         name = main.metadata.get("catalog_filename") or (self.source_path.name if self.source_path else "STL")
         self.reference_models[key] = name, _model_preview(main), inverse
         self.reference_export_meshes[key] = main
+        self._model_layer_ranks[None], self._model_layer_ranks[key] = (
+            self._model_layer_ranks[key], self._model_layer_ranks[None]
+        )
         self.jaw_opacity[None], self.jaw_opacity[key] = self.jaw_opacity.get(key, 1.), self.jaw_opacity.get(None, 1.)
         main_hidden = None in self.hidden_jaws
         partner_hidden = key in self.hidden_jaws
@@ -2061,34 +2089,51 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         self._schedule_side_panels()
 
-    def _schedule_side_panels(self):
+    def _schedule_side_panels(self, *_args):
         if getattr(self, "reference_dock", None) is not None:
             QTimer.singleShot(0, self, self._align_side_panels)
 
+    def _viewport_edge(self):
+        viewport = self.plotter.interactor
+        bounds = QRect(viewport.mapToGlobal(QPoint()), viewport.size())
+        strip = self.mesh_tools_strip
+        if not strip.isVisible():
+            return bounds, True, bounds.right() + 1
+        strip_bounds = QRect(strip.mapToGlobal(QPoint()), strip.size())
+        on_right = strip_bounds.center().x() >= bounds.center().x()
+        edge = strip_bounds.left() if on_right else strip_bounds.right() + 1
+        return bounds, on_right, edge
+
     def _align_side_panels(self):
-        if not self.isVisible() or not self.mesh_tools_dock.isVisible():
+        if not self.isVisible():
             return
-        edge = self.mesh_tools_dock.mapToGlobal(QPoint()).x()
-        viewport_top = self.plotter.interactor.mapToGlobal(QPoint()).y()
+        viewport, on_right, edge = self._viewport_edge()
         available = self.screen().availableGeometry()
-        top = max(available.top(), viewport_top + 12)
-        column_left = edge
+        safe_top = max(available.top(), viewport.top() + self.view_cube.overlay_bottom + 8)
+        bottom = min(viewport.bottom(), available.bottom())
+        left = max(available.left(), viewport.left())
+        right = min(available.right(), viewport.right())
+        top = safe_top
+        inner_edge = edge
         for panel in (self.reference_dock, getattr(self, "_tooth_placement_dock", None)):
-            if panel is not None and panel.isVisible() and panel.property("side_attached"):
-                right = edge if top + panel.height() <= available.bottom() else column_left
-                panel.move(max(available.left(), right - panel.width() - 6),
-                           max(available.top(), min(top, available.bottom() - panel.height())))
-                column_left = min(column_left, panel.x())
-                top = panel.y() + panel.height() + 6
+            if panel is None or not panel.isVisible() or not panel.property("side_attached"):
+                continue
+            fits_below = top + panel.height() - 1 <= bottom
+            anchor = edge if fits_below else inner_edge
+            x = anchor - panel.width() - 6 if on_right else anchor + 6
+            panel.move(max(left, min(x, right - panel.width() + 1)), top if fits_below else safe_top)
+            inner_edge = panel.x() if on_right else panel.x() + panel.width()
+            top = panel.y() + panel.height() + 6
 
     def _place_side_panel(self, dialog):
         dialog.adjustSize()
-        viewport = self.plotter.interactor
-        origin = viewport.mapToGlobal(QPoint())
+        viewport, on_right, edge = self._viewport_edge()
         available = self.screen().availableGeometry()
-        right = min(available.right(), origin.x() + viewport.width())
-        dialog.move(max(available.left(), right - dialog.width() - 8),
-                    max(available.top(), min(origin.y() + 84, available.bottom() - dialog.height())))
+        left = max(available.left(), viewport.left())
+        right = min(available.right(), viewport.right())
+        x = edge - dialog.width() - 8 if on_right else edge + 8
+        top = max(available.top(), viewport.top() + self.view_cube.overlay_bottom + 8)
+        dialog.move(max(left, min(x, right - dialog.width() + 1)), top)
 
     def _visibility_button(self, selected, callback):
         button = mesh_tool_button(self._t('Toggle visibility'), "eye_open")
@@ -2101,112 +2146,141 @@ class MainWindow(QMainWindow):
         button.toggled.connect(callback)
         return button
 
+    def _model_layer_role(self, key):
+        mesh = self.current_preview_mesh if key is None else self.reference_export_meshes.get(key)
+        source = self.source_path if key is None else self.reference_models[key][0]
+        return self._export_jaw_name(mesh, source) if mesh is not None else None
+
+    def _layer_card(self, label, title, selected):
+        card = QFrame()
+        card.setObjectName("modelLayer")
+        card.setProperty("selected", selected)
+        content = QVBoxLayout(card)
+        content.setContentsMargins(5, 4, 5, 4)
+        content.setSpacing(2)
+        row = QHBoxLayout()
+        row.setSpacing(5)
+        content.addLayout(row)
+        badge = QLabel(label)
+        badge.setObjectName("layerBadge")
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setFixedSize(31, 26)
+        name = QLabel()
+        name.setObjectName("layerName")
+        name.setTextFormat(Qt.TextFormat.PlainText)
+        name.setText(name.fontMetrics().elidedText(title, Qt.TextElideMode.ElideMiddle, 140))
+        name.setToolTip(title)
+        return card, content, row, badge, name
+
     def _refresh_reference_panel(self):
         replacement = QWidget()
         replacement.setObjectName("referenceRows")
-        form = QFormLayout(replacement)
-        form.setContentsMargins(8, 6, 8, 6)
-        form.setHorizontalSpacing(8)
-        form.setVerticalSpacing(4)
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
-        entries = [(None, self._t("Active jaw"))]
-        for key, item in self.reference_models.items():
+        layers = QVBoxLayout(replacement)
+        layers.setContentsMargins(4, 4, 4, 4)
+        layers.setSpacing(4)
+        entries = []
+        if self.current_preview_mesh is not None:
+            title = self.current_preview_mesh.metadata.get("catalog_filename") or (
+                self.source_path.name if self.source_path else self._t("Active jaw")
+            )
+            entries.append((None, title, self._model_layer_role(None)))
+        for key, (title, _, _) in self.reference_models.items():
             if key == self.articulator_key and len(self._connector_parts()) == 2:
                 upper_index = self._connector_upper_index()
-                entries.extend((f"connector_half_{i}", f"Articulator · {label}")
+                entries.extend((f"connector_half_{i}", f"Articulator · {label}", None)
                                for i, label in ((upper_index, "U"), (1 - upper_index, "L")))
             else:
-                entries.append((key, item[0]))
-        for key, title in entries:
-            row = QHBoxLayout()
-            row.setSpacing(5)
+                entries.append((key, title.split(" · ", 1)[-1], self._model_layer_role(key)))
+        def layer_rank(entry):
+            key = entry[0]
+            if key is not None and key.startswith("connector_half_"):
+                key = self.articulator_key
+            return self._model_layer_ranks.get(key, 0)
+
+        entries.sort(key=layer_rank)
+        for key, title, role in entries:
+            connector_half = bool(key and key.startswith("connector_half_"))
+            position_key = self.articulator_key if connector_half else key
+            label = "A-" + title[-1] if connector_half else (
+                role[0].upper() if role else "●" if key is None else key.rsplit("_", 1)[-1]
+            )
+            card, content, row, badge, name = self._layer_card(label, title, position_key == self._model_position_key)
             visible = self._visibility_button(key not in self.hidden_jaws,
                                               lambda checked, model=key: self._set_jaw_visible(model, checked))
             visible.toggled.connect(self._mark_catalog_pair_changed)
+            row.addWidget(visible)
+            row.addWidget(badge)
+            row.addWidget(name, 1)
+            edit = mesh_tool_button(self._t("Choose model to edit and position"), "edit")
+            edit.setCheckable(True)
+            edit.setChecked(position_key == self._model_position_key)
+            select = (self._select_model_for_position if key is None or connector_half or key == self.articulator_key
+                      else self._select_reference_for_edit)
+            edit.clicked.connect(lambda _checked=False, model=position_key, callback=select: callback(model))
+            row.addWidget(edit)
+            remove = mesh_tool_button(self._t("Remove from workspace"), "trash")
+            remove.clicked.connect(lambda _checked=False, model=position_key: self._remove_reference_stl(key=model))
+            row.addWidget(remove)
             opacity = QSlider(Qt.Orientation.Horizontal)
             opacity.setStyleSheet("""
-                QSlider::groove:horizontal { height: 4px; background: #42484e; }
-                QSlider::sub-page:horizontal { background: #ef5350; border-radius: 2px; }
-                QSlider::handle:horizontal { background: #ff716d; width: 11px; margin: -4px 0; border-radius: 4px; }
+                QSlider::groove:horizontal { height: 3px; background: #525b65; }
+                QSlider::sub-page:horizontal { background: #d06c71; border-radius: 2px; }
+                QSlider::handle:horizontal { background: #ef9699; width: 9px; margin: -3px 0; border-radius: 4px; }
             """)
             opacity.setRange(0, 100)
             opacity.setValue(round(self.jaw_opacity.get(key, 1.) * 100))
-            percentage = QLabel(f"{opacity.value()}%")
-            percentage.setFixedWidth(34)
-            percentage.setAlignment(Qt.AlignmentFlag.AlignCenter)
             opacity.setToolTip(self._t("Opacity"))
+            percentage = QLabel(f"{opacity.value()}%")
+            percentage.setObjectName("layerOpacity")
+            percentage.setFixedWidth(34)
+            percentage.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             opacity.valueChanged.connect(lambda value, label=percentage: label.setText(f"{value}%"))
             opacity.valueChanged.connect(lambda value, model=key: self._set_jaw_opacity(model, value / 100))
             opacity.valueChanged.connect(self._mark_catalog_pair_changed)
-            row.addWidget(visible)
-            row.addWidget(opacity, 1)
-            row.addWidget(percentage)
-            filename = str(self.source_path or "") if key is None else title
-            mesh = self.current_preview_mesh if key is None else self.reference_export_meshes.get(key)
-            role = self._export_jaw_name(mesh, filename) if mesh is not None else None
-            name = QLabel("U" if role == "upper" else "L" if role == "lower"
-                          else "●" if key is None else key.rsplit("_", 1)[-1])
-            name.setToolTip(title)
-            name.setFixedWidth(33)
-            name.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            name.setStyleSheet("background: #333a43; border-radius: 4px; padding: 4px; font-weight: 600;")
-            connector_half = bool(key and key.startswith("connector_half_"))
-            position_key = self.articulator_key if connector_half else key
-            if key is None or connector_half or key in self.reference_export_meshes:
-                edit = mesh_tool_button(self._t('Choose model to edit and position'), "edit")
-                edit.setCheckable(True)
-                edit.setChecked(position_key == self._model_position_key)
-                if key is None or connector_half or key == self.articulator_key:
-                    edit.clicked.connect(lambda _checked=False, model=position_key: self._select_model_for_position(model))
-                else:
-                    edit.clicked.connect(lambda _checked=False, model=key: self._select_reference_for_edit(model))
-                row.addWidget(edit)
-            if connector_half:
-                name.setText("A-" + title[-1])
-            if key is not None or self.current_preview_mesh is not None:
-                remove = mesh_tool_button(self._t('Remove from workspace'), "trash")
-                remove.clicked.connect(lambda _checked=False, model=position_key: self._remove_reference_stl(key=model))
-                row.addWidget(remove)
-            form.addRow(name, row)
-        for key, _ in entries:
+            opacity_row = QHBoxLayout()
+            opacity_row.setContentsMargins(61, 0, 3, 0)
+            opacity_row.addWidget(opacity, 1)
+            opacity_row.addWidget(percentage)
+            content.addLayout(opacity_row)
+            layers.addWidget(card)
+        for key, _, role in entries:
             mesh = self.current_preview_mesh if key is None else self.reference_export_meshes.get(key)
             if mesh is None:
                 continue
             saved = self._hidden_crown_previews.get(key)
             hidden = saved[2] if saved and saved[0] is mesh else ()
             for index, overlap in enumerate(mesh.metadata.get("crown_overlaps", ())):
-                if overlap:
-                    checkbox = self._visibility_button(
-                        index not in hidden,
-                        lambda checked, jaw=key, tooth=index: self._set_added_crown_visible(jaw, tooth, checked),
-                    )
-                    tooth_row = QHBoxLayout()
-                    tooth_row.addWidget(checkbox)
-                    tooth_row.addStretch(1)
-                    edit = mesh_tool_button(self._t('Edit tooth placement, size and rotation'), "edit")
-                    edit.clicked.connect(lambda _checked=False, jaw=key, tooth=index: self._edit_added_crown(jaw, tooth))
-                    tooth_row.addWidget(edit)
-                    remove = mesh_tool_button("הסר את השן שנוספה", "trash")
-                    remove.clicked.connect(lambda _checked=False, jaw=key, tooth=index: self._remove_crown_layer(jaw, tooth))
-                    tooth_row.addWidget(remove)
-                    role = self._export_jaw_name(mesh, self.source_path if key is None else mesh.metadata.get("pair_source"))
-                    tooth_name = f"שן {index + 1}" if self.ui_language == "he" else f"Tooth {index + 1}"
-                    label = QLabel(f"{role[0].upper() + ' · ' if role else ''}{tooth_name}")
-                    form.addRow(label, tooth_row)
-        replacement.setVisible(True)
-        self.reference_panel_layout.replaceWidget(self.reference_opacity_rows, replacement)
-        self.reference_opacity_rows.hide()
-        self.reference_opacity_rows.deleteLater()
+                if not overlap:
+                    continue
+                tooth_name = f"שן {index + 1}" if self.ui_language == "he" else f"Tooth {index + 1}"
+                card, _, row, badge, name = self._layer_card(role[0].upper() if role else "●", tooth_name, False)
+                row.addWidget(self._visibility_button(
+                    index not in hidden,
+                    lambda checked, jaw=key, tooth=index: self._set_added_crown_visible(jaw, tooth, checked),
+                ))
+                row.addWidget(badge)
+                row.addWidget(name, 1)
+                edit = mesh_tool_button(self._t("Edit tooth placement, size and rotation"), "edit")
+                edit.clicked.connect(lambda _checked=False, jaw=key, tooth=index: self._edit_added_crown(jaw, tooth))
+                row.addWidget(edit)
+                remove = mesh_tool_button(self._t("Remove added tooth"), "trash")
+                remove.clicked.connect(lambda _checked=False, jaw=key, tooth=index: self._remove_crown_layer(jaw, tooth))
+                row.addWidget(remove)
+                layers.addWidget(card)
+        layers.addStretch(1)
+        scrollbar = self.reference_layer_scroll.verticalScrollBar()
+        scroll_position = scrollbar.value()
+        previous = self.reference_layer_scroll.takeWidget()
+        self.reference_layer_scroll.setWidget(replacement)
+        previous.deleteLater()
         self.reference_opacity_rows = replacement
+        self.reference_layer_scroll.setFixedHeight(min(330, max(38, replacement.sizeHint().height())))
+        scrollbar.setValue(scroll_position)
         has_crowns = bool(self.current_preview_mesh is not None
                           and self.current_preview_mesh.metadata.get("attached_crowns"))
         has_layers = bool(self.reference_models or has_crowns)
         self.reference_reopen.setEnabled(has_layers or self.current_preview_mesh is not None)
         if has_layers and not self._models_panel_collapsed and not self.reference_dock.isVisible():
-            if self.reference_dock.isFloating():
-                toolbar = self.mesh_tools_dock
-                anchor = toolbar.mapToGlobal(toolbar.rect().topLeft())
-                self.reference_dock.move(anchor.x() - self.reference_dock.width() - 8, anchor.y() + 110)
             self.reference_dock.show()
             self._schedule_side_panels()
         elif not self.reference_models and not has_crowns:
@@ -2754,6 +2828,7 @@ class MainWindow(QMainWindow):
             self.jaw_opacity.pop(key, None)
         self._remove_connector_halves()
         self.reference_models.clear()
+        self._model_layer_ranks = {None: 0}
         self.reference_export_meshes.clear()
         self._jaw_edit_states.clear()
         self._hidden_crown_previews.clear()
@@ -2814,6 +2889,7 @@ class MainWindow(QMainWindow):
     def _store_reference_surface(self, filename, surface, matrix, *, mesh=None):
         self.reference_serial += 1
         self.active_reference = f"reference_stl_{self.reference_serial}"
+        self._model_layer_ranks[self.active_reference] = self.reference_serial
         self.reference_models[self.active_reference] = (f"{self.reference_serial} · {filename}", surface, matrix)
         if mesh is not None:
             self.reference_export_meshes[self.active_reference] = mesh
@@ -3527,6 +3603,7 @@ class MainWindow(QMainWindow):
             self.reference_models.copy(), self.reference_export_meshes.copy(), self.articulator_key,
             self.jaw_opacity.copy(), self.hidden_jaws.copy(), self.active_reference, self._model_position_key,
             self._catalog_pair_ids, self._catalog_pair_meshes.copy(), self._pair_revision, self._layer_revision,
+            self._model_layer_ranks.copy(),
         )
 
     def _delete_reference_layer(self, key):
@@ -3551,7 +3628,8 @@ class MainWindow(QMainWindow):
             self.plotter.remove_actor(key, render=False)
         (self.reference_models, self.reference_export_meshes, self.articulator_key,
          self.jaw_opacity, self.hidden_jaws, self.active_reference, self._model_position_key,
-         self._catalog_pair_ids, self._catalog_pair_meshes, self._pair_revision, self._layer_revision) = state
+         self._catalog_pair_ids, self._catalog_pair_meshes, self._pair_revision, self._layer_revision,
+         self._model_layer_ranks) = state
         for key in tuple(self._hidden_crown_previews):
             mesh, surface, _ = self._hidden_crown_previews.pop(key)
             if key is None and mesh is self.current_preview_mesh and self.mesh_actor is not None:
@@ -3575,6 +3653,7 @@ class MainWindow(QMainWindow):
             self._model_position_key = None
         was_partner = self._pair_save_target()
         self.reference_models.pop(key)
+        self._model_layer_ranks.pop(key, None)
         self.reference_export_meshes.pop(key, None)
         self._hidden_crown_previews.pop(key, None)
         if key == self.articulator_key:
@@ -3823,7 +3902,7 @@ class MainWindow(QMainWindow):
         self.settings_store.setValue("tooth_gpu_face_limit", self.tooth_gpu_face_limit.value())
         self.settings_store.setValue("allow_thinner_wall", self.allow_thinner_wall.isChecked())
         self.settings_store.setValue("show_process_preview", self.show_process_preview.isChecked())
-        self.settings_store.setValue("mesh_tools_dock", self.saveState())
+        self.settings_store.setValue("mesh_tools_visible", not self.mesh_tools_strip.isHidden())
         self.watch_timer.stop()
         self.report_retention_timer.stop()
         self.engraving_preview_timer.stop()
@@ -4487,6 +4566,8 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, watched, event):
         viewport = hasattr(self, "plotter") and watched is self.plotter.interactor
+        if viewport and event.type() == QEvent.Type.Resize:
+            self._schedule_side_panels()
         if (viewport and not self.busy and getattr(self, "_articulator_placement", None) is not None
                 and event.type() == QEvent.Type.MouseButtonPress
                 and event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
@@ -7663,7 +7744,7 @@ class MainWindow(QMainWindow):
             count = len(selected)
             grouped = any(index.row() in grouped_rows for index in selected)
             for button in (edit, restore):
-                button.setEnabled(count == 1 and not grouped)
+                button.setEnabled(count == 1)
             delete.setEnabled(count == 1)
             open_model.setEnabled(count == 1 and not self.busy)
             open_pair.setEnabled(count == 1 or (count == 2 and not grouped))
@@ -7697,10 +7778,24 @@ class MainWindow(QMainWindow):
             clinic_filter.blockSignals(False)
             show_matches()
 
+        def catalog_action_target(title):
+            selection = table.selectionModel().selectedRows()
+            if len(selection) != 1:
+                return None
+            index = selection[0].row()
+            pair = grouped_rows.get(index)
+            if pair is None:
+                return rows[index]
+            choices = [f"{self._t(label)} · {entry['filename']}"
+                       for label, entry in zip(("Upper jaw", "Lower jaw"), pair, strict=True)]
+            choice, accepted = QInputDialog.getItem(dialog, title, self._t("Choose jaw"),
+                                                  choices, editable=False)
+            return pair[choices.index(choice)] if accepted else None
+
         def edit_details():
-            if table.currentRow() < 0:
+            model = catalog_action_target(self._t("Edit details…"))
+            if model is None:
                 return
-            model = rows[table.currentRow()]
             editor = QDialog(dialog)
             editor.setWindowTitle(self._t('Catalog details'))
             form = QFormLayout(editor)
@@ -7725,9 +7820,9 @@ class MainWindow(QMainWindow):
                     QMessageBox.warning(dialog, self._t('Catalog'), str(error))
 
         def restore_stl():
-            if table.currentRow() < 0:
+            model = catalog_action_target(self._t("Restore STL"))
+            if model is None:
                 return
-            model = rows[table.currentRow()]
             target, _ = QFileDialog.getSaveFileName(dialog, self._t('Restore STL'), model["filename"], "STL (*.stl)")
             if target:
                 try:
