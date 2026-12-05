@@ -92,6 +92,9 @@ def engrave_connector(connector, text, *, text_height=1.6, depth=.22, font="Aria
     source_halves = (halves if base is None else
                      sorted(base.split(only_watertight=False), key=lambda half: half.center_mass[2], reverse=True))
     part = source_halves[index]
+    if not text:
+        halves[index] = part
+        return trimesh.util.concatenate(halves)
     normal = frame[:, 1]
     centers = part.triangles_center
     errors = []

@@ -311,6 +311,61 @@ class Catalog:
                     (model_id, json.dumps(geometry)))
             return model_id
 
+    def update_pair_workspace(self, upper_id, lower_id, matrix, workspace, changes):
+        """Replace the saved geometry of existing jaws while keeping their catalog IDs."""
+        from io import BytesIO
+        from .stl_archive import pack_stl, unpack_stl
+
+        prepared = []
+        for model_id, raw, model_type, geometry in changes:
+            validate_final_stl(BytesIO(raw), model_type)
+            packed = pack_stl(raw)
+            if unpack_stl(packed) != raw:
+                raise ValueError("The edited STL backup could not be restored exactly.")
+            prepared.append((model_id, sha256(raw).hexdigest(), raw, packed, model_type, geometry))
+        folder = self.root / "archives"
+        folder.mkdir(parents=True, exist_ok=True)
+        old_digests = set()
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            roles = dict(db.execute("SELECT id, jaw FROM models WHERE id IN (?, ?)", (upper_id, lower_id)))
+            if roles != {upper_id: "upper", lower_id: "lower"}:
+                raise ValueError("The original catalog pair is no longer available.")
+            for model_id, digest, raw, packed, model_type, geometry in prepared:
+                row = db.execute("SELECT source, digest FROM models WHERE id=?", (model_id,)).fetchone()
+                if model_id not in roles or row is None:
+                    raise ValueError("The original jaw is no longer available.")
+                if db.execute("SELECT 1 FROM models WHERE source=? AND digest=? AND id<>?",
+                              (row["source"], digest, model_id)).fetchone():
+                    raise ValueError("An identical backup already exists for this scan in another catalog entry.")
+                old_digests.add(row["digest"])
+                destination = folder / f"{digest}.dmb"
+                if not destination.exists():
+                    with NamedTemporaryFile(dir=folder, delete=False) as temporary:
+                        temporary_path = Path(temporary.name)
+                        temporary.write(packed)
+                    try:
+                        temporary_path.replace(destination)
+                    finally:
+                        temporary_path.unlink(missing_ok=True)
+                db.execute("""UPDATE models SET digest=?, raw_size=?, packed_size=?, model_type=?
+                              WHERE id=?""", (digest, len(raw), destination.stat().st_size, model_type, model_id))
+                db.execute("""INSERT OR REPLACE INTO model_engraving VALUES (?, ?)""",
+                           (model_id, json.dumps(geometry)))
+            db.execute("INSERT OR IGNORE INTO jaw_pairs VALUES (?, ?)", (upper_id, lower_id))
+            db.execute("INSERT OR REPLACE INTO jaw_pair_poses VALUES (?, ?, ?)", (upper_id, lower_id, json.dumps(matrix)))
+            settings, connector, connector_base = workspace
+            db.execute("INSERT OR REPLACE INTO jaw_pair_workspaces VALUES (?, ?, ?, ?, ?)",
+                       (upper_id, lower_id, json.dumps(settings), connector, connector_base))
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            for digest in old_digests:
+                if not db.execute("SELECT 1 FROM models WHERE digest=? LIMIT 1", (digest,)).fetchone():
+                    try:
+                        (folder / f"{digest}.dmb").unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
     def delete(self, model):
         digest = model["digest"]
         if not re.fullmatch(r"[a-f0-9]{64}", digest):
