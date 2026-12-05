@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 )
 from pyvistaqt import QtInteractor
 import trimesh
+from scipy.spatial import cKDTree
 
 from .view_cube import ViewCube
 
@@ -22,6 +23,41 @@ def load_scan_for_comparison(path):
     # Weld only equal coordinates for shading. Leave the scanner's frame intact.
     mesh.merge_vertices(digits_vertex=8)
     return mesh
+
+
+def source_to_printable(source, printable, scale=1.):
+    """Recover a common frame from unchanged scan triangles in the print surface."""
+    def signatures(mesh):
+        triangles = mesh.triangles
+        edges = np.linalg.norm(triangles - np.roll(triangles, 1, axis=1), axis=2)
+        return np.sort(edges, axis=1)
+
+    source_edges = signatures(source) * scale
+    print_edges = signatures(printable)
+    if len(source_edges) < 2 or not len(print_edges):
+        raise ValueError("אין מספיק משולשים לשחזור המנח.")
+    distances, candidates = cKDTree(source_edges).query(print_edges, k=2)
+    matched = (distances[:, 0] < 1e-5) & (distances[:, 1] > distances[:, 0] + 2e-6)
+    a = source.triangles_center[candidates[matched, 0]] * scale
+    b = printable.triangles_center[matched]
+    if len(a) < 30:
+        raise ValueError("לא נמצאו מספיק משולשים תואמים לשחזור המנח המקורי.")
+    rng = np.random.default_rng(0)
+    sample = rng.choice(len(a), min(4000, len(a)), replace=False)
+    a, b = a[sample], b[sample]
+    best = np.zeros(len(a), dtype=bool)
+    for _ in range(32):
+        ids = rng.choice(len(a), 3, replace=False)
+        transform, _, _ = trimesh.registration.procrustes(a[ids], b[ids], reflection=False, scale=False)
+        inliers = np.linalg.norm(trimesh.transform_points(a, transform) - b, axis=1) < .015
+        if inliers.sum() > best.sum():
+            best = inliers
+        if best.mean() > .9:
+            break
+    if best.sum() < 30 or np.linalg.matrix_rank(a[best] - a[best].mean(axis=0), tol=.05) < 2:
+        raise ValueError("לא ניתן לאמת מנח משותף מול מודל ההדפסה.")
+    transform, _, _ = trimesh.registration.procrustes(a[best], b[best], reflection=False, scale=False)
+    return transform @ np.diag([scale, scale, scale, 1.])
 
 
 class OcclusionView(QDialog):
@@ -83,12 +119,23 @@ class OcclusionView(QDialog):
         if filename:
             self.load(role, filename)
 
-    def load(self, role, filename):
-        self._directory = str(Path(filename).parent)
+    def load(self, role, filename, *, backup=None, matrix=None):
+        if backup is None:
+            self._directory = str(Path(filename).parent)
+            loader = lambda: load_scan_for_comparison(filename)
+        else:
+            from io import BytesIO
+
+            def loader():
+                mesh = load_scan_for_comparison(BytesIO(backup()))
+                if matrix is not None:
+                    mesh.apply_transform(matrix)
+                return mesh
+            filename = f"{filename} (גיבוי)"
         pick, name, *_ = self._controls[role]
         pick.setEnabled(False)
         name.setText(f"טוען {Path(filename).name}…")
-        self._jobs[role] = filename, self._pool.submit(load_scan_for_comparison, filename)
+        self._jobs[role] = filename, self._pool.submit(loader)
         self.timer.start()
 
     def _home_camera(self):
@@ -119,7 +166,10 @@ class OcclusionView(QDialog):
             strength.setEnabled(True)
             self._home_camera()
         if {"upper", "lower"} <= self._model_actors.keys():
-            self.status.setText("שתי הלסתות מוצגות במיקום שבקבצים. רישום נשיכה, אם נטען, מוצג כשכבת ייחוס.")
+            if any("(גיבוי)" in self._controls[role][1].text() for role in ("upper", "lower")):
+                self.status.setText("לסת אחת לפחות נטענה מגיבוי של מודל להדפסה. ייתכן שמיקום הלסתות אינו תואם את הסגר המקורי.")
+            else:
+                self.status.setText("שתי הלסתות מוצגות במיקום שבקבצים. רישום נשיכה, אם נטען, מוצג כשכבת ייחוס.")
         if not self._jobs:
             self.timer.stop()
 

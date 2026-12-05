@@ -346,6 +346,30 @@ def test_report_and_staging_are_separate_from_the_export_folder(monkeypatch, tmp
     assert [path.name for path in destination.iterdir()] == ["scan_solid.stl"]
 
 
+def test_interrupted_batch_resumes_pending_sources_in_same_folder(monkeypatch, tmp_path):
+    mesh = trimesh.creation.box()
+    built = []
+    def load(_pipeline, path):
+        built.append(path.name)
+        return mesh
+    monkeypatch.setattr(batch.DentalModelPipeline, "load", load)
+    monkeypatch.setattr(batch.DentalModelPipeline, "run", lambda *_: SimpleNamespace(
+        final_mesh=mesh, report=SimpleNamespace(watertight=True, components=1),
+        review_required=False, warnings=[],
+    ))
+    sources = [tmp_path / "one.stl", tmp_path / "two.stl"]
+    run = batch.prepare_batch(sources, tmp_path, ModelSettings(), lambda *_: None,
+                              staging_root=tmp_path, cancelled=lambda: bool(built))
+    restored = batch.BatchRun.from_report(run.folder / "batch_report.json")
+    assert restored.pending_sources == [str(sources[1])]
+    assert restored.elapsed_seconds is None
+    result = batch.prepare_batch(restored.pending_sources, tmp_path, ModelSettings(),
+                                 lambda *_: None, resume=restored)
+    assert result.folder == run.folder
+    assert built == ["one.stl", "two.stl"]
+    assert not result.pending_sources and len(result.prepared_items) == 2
+
+
 def test_report_retention_expires_only_old_completed_reports(tmp_path):
     now = 1_800_000_000
     names = ("batch_report.txt", "batch_report.json", "batch_diagnostics.json", "batch_summary.json")

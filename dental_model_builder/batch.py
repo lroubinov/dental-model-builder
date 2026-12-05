@@ -81,6 +81,7 @@ class BatchRun:
     elapsed_seconds: float | None = None
     export_directory: Path | None = None
     started_at: float | None = None
+    planned_sources: list[str] = field(default_factory=list)
     lock: RLock = field(default_factory=RLock, init=False, repr=False)
 
     @classmethod
@@ -106,7 +107,12 @@ class BatchRun:
         return cls(folder, items, settings=summary.get("settings"),
                    elapsed_seconds=summary.get("elapsed_seconds"),
                    export_directory=Path(export_directory) if export_directory else None,
-                   started_at=summary.get("started_at"))
+                   started_at=summary.get("started_at"), planned_sources=summary.get("planned_sources") or [])
+
+    @property
+    def pending_sources(self):
+        completed = {item.source for item in self.items}
+        return [source for source in self.planned_sources if source not in completed]
 
     @property
     def prepared_items(self):
@@ -263,16 +269,25 @@ def copy_unique(source, destination):
     raise OSError(f"No unused export name for {source.name}.")
 
 
-def reports_folder():
-    root = Path(__file__).resolve().parents[1] / "Batch reports"
-    root.mkdir(parents=True, exist_ok=True)
+def legacy_reports_folder():
+    return Path(__file__).resolve().parents[1] / "Batch reports"
+
+
+def reports_folder(*, create=True):
+    from .catalog import data_root
+
+    root = data_root() / "Batch reports"
+    if create:
+        root.mkdir(parents=True, exist_ok=True)
     return root
 
 
-def saved_batches(root, *, last_report=None, recent_reports=(), drafts=False, skipped=None):
+def saved_batches(root, *, last_report=None, recent_reports=(), drafts=False, skipped=None, additional_roots=()):
     """Discover saved runs and known older report folders, newest run first."""
     prefix = "EngravingDraft_" if drafts else "DentalBatch_"
     paths = sorted(root.glob(f"{prefix}*/batch_report.json"))
+    for extra in additional_roots:
+        paths.extend(sorted(extra.glob(f"{prefix}*/batch_report.json")))
     known = [Path(path) for path in recent_reports]
     if last_report:
         known.append(Path(last_report))
@@ -295,7 +310,7 @@ def saved_batches(root, *, last_report=None, recent_reports=(), drafts=False, sk
             if skipped is not None:
                 skipped[path] = error
             continue
-        if run.items and (not drafts or run.items[0].review):
+        if (run.items or run.pending_sources) and (not drafts or (run.items and run.items[0].review)):
             if isinstance(run.started_at, (float, int)) and 0 < run.started_at < 1e11:
                 date = run.started_at
             else:
@@ -399,12 +414,12 @@ def stage_engraving_draft(run, item, mesh, baseline, *, notes=None, reuse_base=F
             logging.getLogger(__name__).warning("Could not remove previous engraving draft: %s", error)
 
 
-def remove_old_batch_reports(root, *, keep=(), now=None):
+def remove_old_batch_reports(root, *, keep=(), now=None, retention_days=14):
     """Expire reports only. Staged, diagnostic, and exported STL files are separate."""
     root = Path(root).resolve()
-    if not root.is_dir():
+    if retention_days <= 0 or not root.is_dir():
         return 0
-    cutoff = (time() if now is None else now) - 14 * 24 * 60 * 60
+    cutoff = (time() if now is None else now) - retention_days * 24 * 60 * 60
     protected = {Path(folder).resolve() for folder in keep}
     names = ("batch_report.txt", "batch_report.json", "batch_diagnostics.json", "batch_summary.json")
     removed = 0
@@ -474,7 +489,7 @@ class StageTimes:
 
 def prepare_batch(sources, destination, settings: ModelSettings, progress, cancelled=lambda: False,
                   *, changed=lambda _run: None, archive=None, watch_root=None, staging_root=None,
-                  arrival_dates=None):
+                  arrival_dates=None, resume=None):
     started = perf_counter()
     sources = list(dict.fromkeys(Path(path).resolve() for path in sources))
     if not sources:
@@ -485,9 +500,14 @@ def prepare_batch(sources, destination, settings: ModelSettings, progress, cance
     settings.validate()
     # Windows creates tempfile directories with a private ACL. Reports need
     # to inherit access from their parent for the desktop and watcher.
-    folder = (Path(staging_root) if staging_root is not None else reports_folder()) / f"DentalBatch_{uuid4().hex[:16]}"
-    folder.mkdir()
-    result = BatchRun(folder, [], settings=asdict(settings), export_directory=Path(destination).resolve(), started_at=time())
+    if resume is None:
+        folder = (Path(staging_root) if staging_root is not None else reports_folder()) / f"DentalBatch_{uuid4().hex[:16]}"
+        folder.mkdir()
+        result = BatchRun(folder, [], settings=asdict(settings), export_directory=Path(destination).resolve(),
+                          started_at=time(), planned_sources=list(map(str, sources)))
+    else:
+        result = resume
+        result.elapsed_seconds = None
     save_batch_summary(result)
     result.save_report()
     changed(result)
@@ -502,7 +522,8 @@ def prepare_batch(sources, destination, settings: ModelSettings, progress, cance
             resources.enter_context(ThreadPoolExecutor(max_workers=1)) if use_gpu and len(sources) > 1 else None
         )
         _build_batch(sources, settings, result, progress, cancelled, gpu_worker, executor, changed, archive, watch_root, dates)
-    result.elapsed_seconds = round(perf_counter() - started, 3)
+    if not result.pending_sources:
+        result.elapsed_seconds = round(sum(item.elapsed_seconds or 0 for item in result.items), 3) if resume else round(perf_counter() - started, 3)
     save_batch_summary(result)
     result.save_report()
     return result
@@ -515,6 +536,7 @@ def save_batch_summary(result):
         temporary.write_text(json.dumps({
             "elapsed_seconds": result.elapsed_seconds, "settings": result.settings,
             "started_at": result.started_at,
+            "planned_sources": result.planned_sources,
             "export_directory": str(result.export_directory) if result.export_directory else None,
         }, indent=2), encoding="utf-8")
         temporary.replace(path)
@@ -549,6 +571,7 @@ def _build_batch(sources, settings, result, progress, cancelled, gpu_worker, exe
     folder = result.folder
     suffix = {"Full Base": "solid", "Hollow": "hollow", "Horseshoe": "horseshoe"}[settings.model_type]
     pending = None
+    completed_count = len(result.items)
     for index, path in enumerate(sources):
         if cancelled():
             break
@@ -622,7 +645,17 @@ def _build_batch(sources, settings, result, progress, cancelled, gpu_worker, exe
                 update("Saving validated STL", 97)
                 pipeline.export(final_mesh, temporary)
                 update("Checking saved STL", 98)
-                validate_final_stl(temporary, item.model_type)
+                try:
+                    validate_final_stl(temporary, item.model_type)
+                except (ValueError, RuntimeError):
+                    from .catalog import repair_isolated_stl_edge
+
+                    update("Retry: rebuilding one shared edge", 98)
+                    repaired = repair_isolated_stl_edge(temporary.read_bytes(), item.model_type)
+                    if repaired is None:
+                        raise
+                    temporary.write_bytes(repaired[0])
+                    item.notes.append("Automatically rebuilt one isolated shared edge and validated the STL.")
                 temporary.replace(output)
             finally:
                 temporary.unlink(missing_ok=True)
@@ -644,7 +677,7 @@ def _build_batch(sources, settings, result, progress, cancelled, gpu_worker, exe
                 diagnostic = getattr(model, "stages", {}).get("Trimmed")
             if diagnostic is not None:
                 try:
-                    save_failure_preview(folder, index, item, exc, diagnostic)
+                    save_failure_preview(folder, completed_count + index, item, exc, diagnostic)
                 except (OSError, ValueError) as preview_error:
                     item.diagnostics.append(f"Could not save the last cut: {preview_error}")
         timer.mark(None)

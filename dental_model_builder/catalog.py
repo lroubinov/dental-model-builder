@@ -85,7 +85,7 @@ def scan_details(source, watch_root=None):
         if len(relative.parts) > 1:
             clinic = relative.parts[0]
     name = source.stem
-    jaw_match = re.search(r"(?:^|[ _-])(upper|lower)[ _-]*jaw$", name, re.IGNORECASE)
+    jaw_match = re.search(r"[ _-]*(upper|lower)[ _-]*jaw$", name, re.IGNORECASE)
     jaw = jaw_match[1].lower() if jaw_match else None
     if jaw_match:
         name = name[:jaw_match.start()]
@@ -185,7 +185,52 @@ class Catalog:
         db.execute("""CREATE TABLE IF NOT EXISTS model_engraving (
             model_id INTEGER PRIMARY KEY, geometry TEXT NOT NULL
         )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS jaw_pairs (
+            upper_id INTEGER NOT NULL, lower_id INTEGER NOT NULL, PRIMARY KEY (upper_id, lower_id)
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS jaw_pair_poses (
+            upper_id INTEGER NOT NULL, lower_id INTEGER NOT NULL, matrix TEXT NOT NULL,
+            PRIMARY KEY (upper_id, lower_id)
+        )""")
         return db
+
+    def save_jaw_pair(self, upper_id, lower_id, matrix=None):
+        with closing(self._connect()) as db, db:
+            jaws = dict(db.execute("SELECT id, jaw FROM models WHERE id IN (?, ?)", (upper_id, lower_id)))
+            if jaws.get(upper_id) != "upper" or jaws.get(lower_id) != "lower":
+                raise ValueError("Select one upper and one lower model.")
+            db.execute("INSERT OR IGNORE INTO jaw_pairs VALUES (?, ?)", (upper_id, lower_id))
+            if matrix is not None:
+                db.execute("""INSERT INTO jaw_pair_poses VALUES (?, ?, ?)
+                    ON CONFLICT(upper_id, lower_id) DO UPDATE SET matrix=excluded.matrix""",
+                           (upper_id, lower_id, json.dumps(matrix)))
+
+    def jaw_pair_pose(self, upper_id, lower_id):
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT matrix FROM jaw_pair_poses WHERE upper_id=? AND lower_id=?",
+                             (upper_id, lower_id)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def pair_batch_models(self, items):
+        ids = {item.catalog_id for item in items if item.catalog_id}
+        if not ids:
+            return
+        groups = {}
+        for row in self.models():
+            if row["id"] in ids and row["patient"].strip() and row["jaw"] in {"upper", "lower"}:
+                key = tuple((row[field] or "").strip().casefold() for field in ("patient", "clinic"))
+                groups.setdefault(key, {}).setdefault(row["jaw"], []).append(row["id"])
+        for jaws in groups.values():
+            upper, lower = jaws.get("upper", []), jaws.get("lower", [])
+            if len(upper) == len(lower) == 1:
+                self.save_jaw_pair(upper[0], lower[0])
+
+    def jaw_pairs(self):
+        with closing(self._connect()) as db:
+            return [tuple(row) for row in db.execute("""SELECT upper_id, lower_id FROM jaw_pairs
+                JOIN models u ON u.id = upper_id AND u.jaw = 'upper'
+                JOIN models l ON l.id = lower_id AND l.jaw = 'lower'
+                ORDER BY jaw_pairs.rowid DESC""")]
 
     def archive(self, item, stl, watch_root=None, *, verified=False):
         from io import BytesIO
@@ -259,6 +304,8 @@ class Catalog:
             if not deleted:
                 return
             db.execute("DELETE FROM model_engraving WHERE model_id=?", (model["id"],))
+            db.execute("DELETE FROM jaw_pairs WHERE upper_id=? OR lower_id=?", (model["id"], model["id"]))
+            db.execute("DELETE FROM jaw_pair_poses WHERE upper_id=? OR lower_id=?", (model["id"], model["id"]))
             db.commit()
             # A concurrent archive may have registered the same STL since commit.
             db.execute("BEGIN IMMEDIATE")

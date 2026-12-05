@@ -7,9 +7,11 @@ from vtkmodules.vtkRenderingCore import vtkCellPicker, vtkRenderer
 
 
 class CrownGizmo:
-    def __init__(self, plotter, crown_actor):
+    def __init__(self, plotter, crown_actor, *, size_factor=.8, max_size=None):
         self.plotter = plotter
         self.crown_actor = crown_actor
+        self.size_factor = size_factor
+        self.max_size = max_size
         self.mode = "All"
         self.handles = {}
         self.drag = None
@@ -46,7 +48,9 @@ class CrownGizmo:
             return
         bounds = np.asarray(self.crown_actor.GetBounds()).reshape(3, 2)
         origin = bounds.mean(axis=1)
-        length = max(2., float(np.max(np.ptp(bounds, axis=1))) * 0.8)
+        length = max(2., float(np.max(np.ptp(bounds, axis=1))) * self.size_factor)
+        if self.max_size is not None:
+            length = min(length, self.max_size)
         axes = np.eye(3)
         for index, (axis, color) in enumerate(zip(axes, ("#ff626d", "#56dc7e", "#66a8ff"), strict=True)):
             for kind in ("Move", "Rotate", "Scale"):

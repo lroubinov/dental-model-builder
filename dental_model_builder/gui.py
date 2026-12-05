@@ -10,6 +10,7 @@ import sqlite3
 import time
 from dataclasses import asdict, replace
 from io import BytesIO
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
@@ -18,7 +19,7 @@ from tempfile import TemporaryDirectory, mkdtemp
 import numpy as np
 import pyvista as pv
 import trimesh
-from PySide6.QtCore import QEvent, QLockFile, QObject, QPoint, QPointF, QSettings, QSignalBlocker, QThread, QTimer, Qt, QUrl, Signal, Slot
+from PySide6.QtCore import QEvent, QItemSelectionModel, QLockFile, QObject, QPoint, QPointF, QSettings, QSignalBlocker, QThread, QTimer, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QBrush, QCloseEvent, QColor, QDesktopServices, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
@@ -68,7 +69,7 @@ from .pipeline import (
     ModelSettings, PipelineResult,
 )
 from .batch import (
-    BatchItem, BatchRun, StageTimes, copy_unique, prepare_batch, remove_old_batch_reports, reports_folder, saved_batches,
+    BatchItem, BatchRun, StageTimes, copy_unique, legacy_reports_folder, prepare_batch, remove_old_batch_reports, reports_folder, saved_batches,
     delete_saved_batch, discard_engraving_base, save_batch_summary, save_engraving_base, save_failure_preview,
     stage_engraving_draft,
 )
@@ -240,6 +241,29 @@ class ScrollSafeDoubleSpinBox(QDoubleSpinBox):
 class ScrollSafeSpinBox(QSpinBox):
     def wheelEvent(self, event):
         event.ignore()
+
+
+class FloatingPanelHandle(QLabel):
+    def __init__(self, panel):
+        super().__init__("⠿  מודלים נוספים", panel)
+        self.panel = panel
+        self.offset = None
+        self.setCursor(Qt.CursorShape.SizeAllCursor)
+        self.setContentsMargins(8, 4, 8, 4)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.offset = event.globalPosition().toPoint() - self.panel.pos()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self.offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.panel.move(event.globalPosition().toPoint() - self.offset)
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self.offset = None
+        event.accept()
 
 
 class LoadWorker(QObject):
@@ -566,7 +590,7 @@ class BatchWorker(QObject):
     failed = Signal(str)
     changed = Signal(object)
 
-    def __init__(self, paths, destination, settings, *, catalog=None, watch_root=None, watch_jobs=None):
+    def __init__(self, paths, destination, settings, *, catalog=None, watch_root=None, watch_jobs=None, resume=None):
         super().__init__()
         self.paths = paths
         self.destination = destination
@@ -574,6 +598,7 @@ class BatchWorker(QObject):
         self.catalog = catalog
         self.watch_root = watch_root
         self.watch_jobs = dict(watch_jobs or {})
+        self.resume = resume
 
     def _changed(self, run):
         if self.watch_jobs and run.items:
@@ -596,10 +621,16 @@ class BatchWorker(QObject):
                 archive=(lambda item, path: self.catalog.archive(item, path, self.watch_root, verified=True)) if self.catalog else None,
                 watch_root=self.watch_root,
                 arrival_dates=arrival_dates,
+                resume=self.resume,
             )
         except Exception as exc:
             self.failed.emit(str(exc))
         else:
+            if self.catalog is not None:
+                try:
+                    self.catalog.pair_batch_models(result.items)
+                except (OSError, ValueError, sqlite3.Error):
+                    logging.getLogger(__name__).exception("Could not save Batch jaw pairs")
             self.complete.emit(result)
         finally:
             for job in self.watch_jobs.values():
@@ -749,10 +780,60 @@ class MainWindow(QMainWindow):
             protected.append(self.active_batch_review[0].folder)
         if self.retry_batch_entry is not None:
             protected.append(self.retry_batch_entry[0].folder)
-        try:
-            remove_old_batch_reports(reports_folder(), keep=protected)
-        except OSError as error:
-            self.statusBar().showMessage(f"Could not check Batch report retention: {error}")
+        days = self.settings_store.value("batch_report_retention_days", 14, type=int)
+        if days <= 0:
+            return
+        for root in {reports_folder(create=False), legacy_reports_folder()}:
+            try:
+                remove_old_batch_reports(root, keep=protected, retention_days=days)
+            except OSError as error:
+                logging.getLogger(__name__).warning("Could not check Batch report retention in %s: %s", root, error)
+
+    def _choose_batch_report_retention(self):
+        days, accepted = QInputDialog.getInt(
+            self, self._t("Batch report retention / שמירת דוחות Batch"),
+            self._t("Delete completed reports after how many days? (0 = keep forever) / מחיקת דוחות לאחר כמה ימים? (0 = ללא מחיקה)"),
+            self.settings_store.value("batch_report_retention_days", 14, type=int), 0, 3650,
+        )
+        if accepted:
+            self.settings_store.setValue("batch_report_retention_days", days)
+            self._expire_batch_reports()
+
+    def _check_for_app_update(self):
+        from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
+        from . import __version__
+
+        if getattr(self, "_update_reply", None) is not None:
+            return
+        if not hasattr(self, "_update_network"):
+            self._update_network = QNetworkAccessManager(self)
+        project = "lroubinov/dental-model-builder"
+        request = QNetworkRequest(QUrl(f"https://api.github.com/repos/{project}/releases/latest"))
+        request.setTransferTimeout(10000)
+        reply = self._update_network.get(request)
+        self._update_reply = reply
+
+        def finished():
+            self._update_reply = None
+            try:
+                release = json.loads(bytes(reply.readAll()))
+                tag = release.get("tag_name", "")
+                version = tuple(map(int, tag.removeprefix("v").split(".")))
+                installed = tuple(map(int, __version__.split(".")))
+                if len(version) != 3 or not any(asset.get("name") == "DentalModelBuilder-Setup.exe"
+                                                for asset in release.get("assets", [])):
+                    raise ValueError("The release has no Windows installer.")
+            except (ValueError, TypeError, AttributeError):
+                QMessageBox.information(self, "עדכונים", "לא ניתן לבדוק כרגע אם קיים מתקין חדש.")
+            else:
+                if version <= installed:
+                    QMessageBox.information(self, "עדכונים", f"הגרסה המותקנת עדכנית ({__version__}).")
+                elif QMessageBox.question(self, "עדכונים", f"זמינה גרסה {tag}. לפתוח את דף ההורדה?") == QMessageBox.StandardButton.Yes:
+                    QDesktopServices.openUrl(QUrl(f"https://github.com/{project}/releases/tag/v{'.'.join(map(str, version))}"))
+            finally:
+                reply.deleteLater()
+
+        reply.finished.connect(finished)
 
     def _build_ui(self) -> None:
         open_action = QAction("Open STL…", self)
@@ -768,8 +849,7 @@ class MainWindow(QMainWindow):
         file_menu.addActions([open_action, open_printable_action, export_action])
         file_menu.addAction("Save last build diagnostics…", self._save_build_diagnostics)
         file_menu.addAction("Resume engraving draft…", self._open_engraving_draft)
-        file_menu.addAction("הורדת גרסה עדכנית…", lambda: QDesktopServices.openUrl(
-            QUrl("https://github.com/lroubinov/dental-model-builder/releases/latest")))
+        file_menu.addAction("בדוק עדכונים…", self._check_for_app_update)
         batch_menu = self.menuBar().addMenu("Batch")
         self.batch_files_action = batch_menu.addAction("Prepare STL files…", self.open_batch_files)
         self.batch_folder_action = batch_menu.addAction("Prepare folder…", self.open_batch_folder)
@@ -788,6 +868,7 @@ class MainWindow(QMainWindow):
         view_menu = self.menuBar().addMenu("View")
         settings_menu = self.menuBar().addMenu("Settings")
         settings_menu.addAction("Language…", self._choose_ui_language)
+        settings_menu.addAction(self._t("Batch report retention / שמירת דוחות Batch"), self._choose_batch_report_retention)
         self.gray_theme_action = view_menu.addAction("Gray workspace / ערכת צבעים אפורה")
         self.gray_theme_action.setCheckable(True)
         self.gray_theme_action.toggled.connect(self._set_workspace_theme)
@@ -1452,6 +1533,34 @@ class MainWindow(QMainWindow):
         self.print_support_button = mesh_tool_button("Print supports…", "support")
         self.print_support_button.clicked.connect(self._open_print_support)
         tools(self.print_support_button, self.undo_edit_button, self.redo_edit_button, self.reset_edit_button)
+        self.reference_models = {}
+        self.jaw_opacity = {None: 1.}
+        self.hidden_jaws = set()
+        self.active_reference = None
+        self.reference_serial = 0
+        reference_add = mesh_tool_button("הוסף מודל נוסף", "arch_add")
+        reference_add.clicked.connect(self._add_reference_stl)
+        self.reference_rotate = mesh_tool_button("מקם את המודל הנוסף", "arch_rotate")
+        self.reference_rotate.clicked.connect(self._rotate_reference_stl)
+        self.reference_remove = mesh_tool_button("הסר את המודל הנוסף", "arch_remove")
+        self.reference_remove.clicked.connect(self._remove_reference_stl)
+        self.reference_rotate.setEnabled(False)
+        self.reference_remove.setEnabled(False)
+        tools(reference_add)
+        self.reference_panel = QWidget()
+        self.reference_panel_layout = QVBoxLayout(self.reference_panel)
+        reference_tools = QHBoxLayout()
+        reference_tools.addWidget(self.reference_rotate)
+        reference_tools.addWidget(self.reference_remove)
+        self.reference_panel_layout.addLayout(reference_tools)
+        self.reference_opacity_rows = QWidget()
+        self.reference_panel_layout.addWidget(self.reference_opacity_rows)
+        contacts = mesh_tool_button("מפת מגעים", "arch_contacts")
+        contacts.clicked.connect(self._show_reference_contacts)
+        opening = mesh_tool_button("הדמיית פתיחת לסת", "arch_open")
+        opening.clicked.connect(self._open_reference_jaw)
+        reference_tools.addWidget(contacts)
+        reference_tools.addWidget(opening)
         tools_layout.addStretch(1)
         self.plotter = QtInteractor(preview)
         self.plotter.interactor.setMouseTracking(True)
@@ -1500,6 +1609,17 @@ class MainWindow(QMainWindow):
         saved_dock = self.settings_store.value("mesh_tools_dock")
         if saved_dock is not None:
             self.restoreState(saved_dock)
+        self.reference_dock = QDockWidget("מודלים נוספים", self)
+        self.reference_dock.setObjectName("reference_models_dock")
+        self.reference_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
+        self.reference_dock.setWidget(self.reference_panel)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.reference_dock)
+        self.reference_dock.setTitleBarWidget(FloatingPanelHandle(self.reference_dock))
+        self.reference_dock.setFloating(True)
+        self.reference_dock.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+        self.reference_dock.setFixedWidth(300)
+        self.reference_panel.setStyleSheet("QWidget { background-color: #26292d; }")
+        self.reference_dock.hide()
         root.setStretchFactor(1, 1)
         root.setSizes([310, 815])
         self.setStatusBar(QStatusBar())
@@ -1579,17 +1699,442 @@ class MainWindow(QMainWindow):
             self.plotter.reset_camera()
 
     @Slot()
-    def _open_occlusion_preview(self):
+    def _open_occlusion_preview(self, pair=None):
         from .occlusion_view import OcclusionView
 
         if self._occlusion_view is not None:
             self._occlusion_view.raise_()
             self._occlusion_view.activateWindow()
+            if pair:
+                self._load_occlusion_pair(pair)
             return
         directory = str(self.source_path.parent) if self.source_path is not None else ""
         self._occlusion_view = OcclusionView(self, directory)
         self._occlusion_view.finished.connect(lambda _result: setattr(self, "_occlusion_view", None))
         self._occlusion_view.show()
+        if pair:
+            self._load_occlusion_pair(pair)
+
+    def _load_occlusion_pair(self, pair):
+        upper_id, lower_id = (pair[role].get("id") for role in ("upper", "lower"))
+        pose = self.catalog.jaw_pair_pose(upper_id, lower_id) if upper_id and lower_id else None
+        for role, model in pair.items():
+            source = model["source"]
+            if pose is None and source and Path(source).is_file():
+                self._occlusion_view.load(role, source)
+            else:
+                self._occlusion_view.load(role, model["filename"],
+                                          backup=lambda entry=model: self.catalog.read_stl(entry),
+                                          matrix=pose if role == "lower" else None)
+
+    def _open_batch_bite(self):
+        run = self.active_batch_review[0] if self.active_batch_review else self.batch_result
+        if run is None:
+            self.statusBar().showMessage("אין Batch פתוח.", 5000)
+            return
+        pair = {}
+        for jaw, title in (("upper", "לסת עליונה"), ("lower", "לסת תחתונה")):
+            sources = list(dict.fromkeys(item.source for item in run.items
+                                         if Path(item.source).is_file()
+                                         and (scan_details(item.source)[2] == jaw
+                                              or Path(item.source).stem.casefold().endswith(f"{jaw}jaw"))))
+            if not sources:
+                QMessageBox.information(self, "תצוגת סגר", f"סריקת המקור של {title} אינה זמינה ב־Batch.")
+                return
+            selected = sources[0]
+            if len(sources) > 1:
+                selected, accepted = QInputDialog.getItem(self, "תצוגת סגר", title, sources, editable=False)
+                if not accepted:
+                    return
+            pair[jaw] = {"source": selected}
+        self._show_source_pair([model["source"] for model in pair.values()])
+
+    def _show_source_pair(self, sources):
+        from .occlusion_view import load_scan_for_comparison
+
+        try:
+            surfaces = [(source, _model_preview(load_scan_for_comparison(source))) for source in sources]
+        except (OSError, ValueError, RuntimeError) as error:
+            QMessageBox.warning(self, "תצוגת סגר", str(error))
+            return
+        transform_dialog = getattr(self, "_reference_transform_dialog", None)
+        if transform_dialog is not None:
+            transform_dialog.reject()
+        for source, surface in surfaces:
+            self._store_reference_surface(f"מקור · {Path(source).name}", surface, np.eye(4))
+        self._set_jaw_visible(None, False)
+        self._refresh_reference_panel()
+        self.plotter.reset_camera()
+        self.plotter.render()
+
+    def _refresh_reference_panel(self):
+        replacement = QWidget()
+        form = QFormLayout(replacement)
+        for key, title in [(None, "מודל ראשי"), *((key, item[0]) for key, item in self.reference_models.items())]:
+            row = QHBoxLayout()
+            visible = QCheckBox("הצג")
+            visible.setChecked(key not in self.hidden_jaws)
+            visible.toggled.connect(lambda checked, model=key: self._set_jaw_visible(model, checked))
+            opacity = QSlider(Qt.Orientation.Horizontal)
+            opacity.setRange(0, 100)
+            opacity.setValue(round(self.jaw_opacity.get(key, 1.) * 100))
+            percentage = QLabel(f"{opacity.value()}%")
+            opacity.valueChanged.connect(lambda value, label=percentage: label.setText(f"{value}%"))
+            opacity.valueChanged.connect(lambda value, model=key: self._set_jaw_opacity(model, value / 100))
+            row.addWidget(visible)
+            row.addWidget(opacity, 1)
+            row.addWidget(percentage)
+            filename = str(self.source_path or "") if key is None else title
+            folded = filename.casefold()
+            name = QLabel("U" if "upper" in folded else "L" if "lower" in folded
+                          else "●" if key is None else key.rsplit("_", 1)[-1])
+            name.setToolTip(title)
+            name.setFixedWidth(22)
+            form.addRow(name, row)
+        self.reference_panel_layout.replaceWidget(self.reference_opacity_rows, replacement)
+        self.reference_opacity_rows.hide()
+        self.reference_opacity_rows.deleteLater()
+        self.reference_opacity_rows = replacement
+        if self.reference_models and not self.reference_dock.isVisible():
+            toolbar = self.mesh_tools_dock
+            anchor = toolbar.mapToGlobal(toolbar.rect().topLeft())
+            self.reference_dock.move(anchor.x() - self.reference_dock.width() - 8, anchor.y() + 110)
+            self.reference_dock.show()
+        elif not self.reference_models:
+            self.reference_dock.hide()
+
+    def _set_jaw_visible(self, key, visible):
+        self.plotter.remove_actor("jaw_contacts", render=False)
+        if visible:
+            self.hidden_jaws.discard(key)
+        else:
+            self.hidden_jaws.add(key)
+        actor = self.mesh_actor if key is None else self.plotter.renderer.actors.get(key)
+        if actor is not None:
+            actor.SetVisibility(visible)
+            self.plotter.render()
+
+    def _set_jaw_opacity(self, key, value):
+        self.jaw_opacity[key] = value
+        actor = self.mesh_actor if key is None else self.plotter.renderer.actors.get(key)
+        if actor is not None:
+            actor.prop.opacity = value
+            self.plotter.render()
+
+    def _show_reference_contacts(self):
+        overlay = self.plotter.renderer.actors.get("jaw_contacts")
+        if overlay is not None:
+            overlay.SetVisibility(not overlay.GetVisibility())
+            self.plotter.render()
+            return
+        if not self._select_reference():
+            return
+        other = next((key for key in self.reference_models
+                      if key != self.active_reference and key not in self.hidden_jaws), None)
+        fixed = (self.mesh_actor if None not in self.hidden_jaws
+                 else self.plotter.renderer.actors.get(other))
+        moving = self.plotter.renderer.actors.get(self.active_reference)
+        if fixed is None or moving is None or self.active_reference in self.hidden_jaws:
+            QMessageBox.information(self.reference_dock, "מפת קרבה", "הצג שתי לסתות כדי למפות קרבה.")
+            return
+        points = fixed.mapper.dataset.points
+        first = trimesh.transform_points(points[::max(1, (len(points) + 29999) // 30000)], fixed.user_matrix)
+        target = moving.mapper.dataset
+        local = trimesh.transform_points(first, np.linalg.inv(moving.user_matrix))
+        _, nearest = target.find_closest_cell(local, return_closest_point=True)
+        nearest = trimesh.transform_points(nearest, moving.user_matrix)
+        distance = np.linalg.norm(nearest - first, axis=1)
+        close = distance <= .35
+        if not close.any():
+            QMessageBox.information(self.reference_dock, "מפת קרבה",
+                                    "לא נמצאו נקודות במרחק של עד 0.35 מ״מ בין המודלים המוצגים.")
+            return
+        colors = np.array([[255, 65, 53], [245, 191, 46], [65, 145, 255]], dtype=np.uint8)
+        cloud = pv.PolyData(first[close])
+        cloud["Proximity"] = colors[np.digitize(distance[close], [.10, .22])]
+        self.plotter.add_mesh(cloud, name="jaw_contacts", scalars="Proximity", rgb=True,
+                              point_size=7, render_points_as_spheres=True, pickable=False, reset_camera=False)
+        self.statusBar().showMessage("קרבת משטחים: אדום עד 0.10, צהוב עד 0.22, כחול עד 0.35 מ״מ.", 8000)
+
+    def _open_reference_jaw(self):
+        existing = getattr(self, "_reference_opening_dialog", None)
+        if existing is not None:
+            existing.raise_()
+            return
+        if not self._select_reference():
+            return
+        actor = self.plotter.renderer.actors.get(self.active_reference)
+        if actor is None:
+            return
+        self.plotter.remove_actor("jaw_contacts", render=False)
+        original = actor.user_matrix.copy()
+        bounds = np.asarray(actor.GetBounds()).reshape(3, 2)
+        pivot = bounds.mean(axis=1)
+        key = self.active_reference
+        from hashlib import sha256
+
+        filename = self.reference_models[key][0].split(" · ", 1)[-1]
+        setting = "reference_hinge/" + sha256(filename.encode("utf-8")).hexdigest()
+        saved = self.settings_store.value(setting, [], type=list)
+        if len(saved) == 4:
+            pivot = np.asarray(saved[:3], dtype=float)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("הדמיית פתיחת לסת")
+        form = QFormLayout(dialog)
+        axis = QComboBox(dialog)
+        axis.addItems(["X", "Y", "Z"])
+        if len(saved) == 4:
+            axis.setCurrentIndex(int(saved[3]))
+        form.addRow("ציר סיבוב", axis)
+        for coordinate, label in enumerate("XYZ"):
+            field = ScrollSafeDoubleSpinBox(dialog)
+            field.setRange(-1000, 1000)
+            field.setValue(pivot[coordinate])
+            field.valueChanged.connect(lambda value, index=coordinate: set_pivot(index, value))
+            form.addRow(f"מרכז ציר {label} (מ״מ)", field)
+        opening = QSlider(Qt.Orientation.Horizontal, dialog)
+        opening.setRange(-35, 35)
+        form.addRow("זווית פתיחה", opening)
+
+        def update():
+            current = self.plotter.renderer.actors.get(key)
+            if current is None:
+                return
+            transform = trimesh.transformations.rotation_matrix(
+                np.radians(opening.value()), np.eye(3)[axis.currentIndex()], point=pivot)
+            current.user_matrix = transform @ original
+            self.plotter.render()
+
+        def set_pivot(index, value):
+            pivot[index] = value
+            update()
+
+        axis.currentIndexChanged.connect(update)
+        opening.valueChanged.connect(update)
+        def finish():
+            self._reference_opening_dialog = None
+            self.settings_store.setValue(setting, [*map(float, pivot), axis.currentIndex()])
+            current = self.plotter.renderer.actors.get(key)
+            if current is not None:
+                current.user_matrix = self.reference_models[key][2]
+            self.plotter.render()
+
+        self._reference_opening_dialog = dialog
+        dialog.finished.connect(finish)
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.move(self.reference_dock.pos() - QPoint(dialog.sizeHint().width() + 8, 0))
+        dialog.show()
+
+    def _add_reference_stl(self):
+        from .occlusion_view import load_scan_for_comparison, source_to_printable
+
+        choices = ["Batch", "קטלוג", "חיפוש במחשב"]
+        source, accepted = QInputDialog.getItem(self, "הוסף מודל נוסף", "בחר מקור", choices, editable=False)
+        if not accepted:
+            return
+        matrix = np.eye(4)
+        try:
+            if source == choices[0]:
+                picked = self._choose_batch_reference()
+                if picked is None:
+                    return
+                path, original, scale, main_item, added_item = picked
+                if self.source_path is None or not self.source_path.is_file() or self.current_preview_mesh is None:
+                    raise ValueError("נדרשים מודל ראשי פתוח וסריקת המקור שלו כדי לשחזר את המנח.")
+                if original.resolve() == self.source_path.resolve():
+                    raise ValueError("בחר סריקה שונה מהמודל הראשי.")
+                added = load_scan_for_comparison(path)
+                added_frame = source_to_printable(load_scan_for_comparison(original), added, scale)
+                if self.current_stage_name == "Loaded scan":
+                    main_frame = self.mesh_actor.user_matrix
+                elif self.current_stage_name == "Printable model":
+                    main_frame = source_to_printable(load_scan_for_comparison(self.source_path),
+                                                     self.current_preview_mesh, scale)
+                else:
+                    raise ValueError("עבור למודל ההדפסה או לסריקה המקורית לפני הוספת הלסת.")
+                matrix = main_frame @ np.linalg.inv(added_frame)
+                if (self.current_stage_name == "Printable model" and main_item is not None
+                        and main_item.catalog_id and added_item.catalog_id):
+                    main_jaw, added_jaw = (scan_details(item.source)[2] for item in (main_item, added_item))
+                    if {main_jaw, added_jaw} == {"upper", "lower"}:
+                        upper, lower = (main_item, added_item) if main_jaw == "upper" else (added_item, main_item)
+                        pose = matrix if main_jaw == "upper" else np.linalg.inv(matrix)
+                        try:
+                            self.catalog.save_jaw_pair(upper.catalog_id, lower.catalog_id, pose.tolist())
+                        except (OSError, ValueError, sqlite3.Error):
+                            logging.getLogger(__name__).exception("Could not save jaw pair pose")
+            elif source == choices[1]:
+                model = self._show_catalog(reference=True)
+                path = BytesIO(self.catalog.read_stl(model)) if model else None
+            else:
+                path, _ = QFileDialog.getOpenFileName(self, "הוסף מודל נוסף", "", "STL (*.stl)")
+            if not path:
+                return
+            surface = _model_preview(added if source == choices[0] else load_scan_for_comparison(path))
+        except (OSError, ValueError, RuntimeError) as error:
+            QMessageBox.warning(self, "Add reference STL", str(error))
+            return
+        transform_dialog = getattr(self, "_reference_transform_dialog", None)
+        if transform_dialog is not None:
+            transform_dialog.reject()
+        filename = model["filename"] if source == choices[1] else Path(path).name
+        if source == choices[2] and self.current_stage_name == "Loaded scan" and self.mesh_actor is not None:
+            matrix = self.mesh_actor.user_matrix.copy()
+        self._store_reference_surface(filename, surface, matrix)
+        self._refresh_reference_panel()
+        if self.current_preview_mesh is None:
+            self.plotter.reset_camera()
+        self.plotter.render()
+
+    def _store_reference_surface(self, filename, surface, matrix):
+        self.reference_serial += 1
+        self.active_reference = f"reference_stl_{self.reference_serial}"
+        self.reference_models[self.active_reference] = (f"{self.reference_serial} · {filename}", surface, matrix)
+        self.reference_rotate.setEnabled(True)
+        self.reference_remove.setEnabled(True)
+        self._draw_reference_stl()
+
+    def _choose_batch_reference(self):
+        run = self.active_batch_review[0] if self.active_batch_review else self.batch_result
+        if run is None:
+            self.statusBar().showMessage("אין Batch פתוח.", 5000)
+            return None
+        scale = float((run.settings or {}).get("model_scale_percent", 100.)) / 100.
+        main = next((item for item in run.items if self.source_path == Path(item.source)), None)
+        paths = {f"{index + 1} · {Path(item.source).name}": (run.folder / item.artifact, Path(item.source), scale, main, item)
+                 for index, item in enumerate(run.items)
+                 if item.artifact and (run.folder / item.artifact).is_file() and Path(item.source).is_file()}
+        if not paths:
+            self.statusBar().showMessage("אין סריקות מקור זמינות בהרצה הזו.", 5000)
+            return None
+        label, accepted = QInputDialog.getItem(self, "Batch", "בחר מודל", list(paths), editable=False)
+        return paths[label] if accepted else None
+
+    def _rotate_reference_stl(self):
+        if getattr(self, "_reference_transform_dialog", None) is not None:
+            self._reference_transform_dialog.raise_()
+            return
+        if not self._select_reference():
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("מיקום המודל הנוסף")
+        form = QFormLayout(dialog)
+        original = self.reference_models[self.active_reference][2].copy()
+        mode = QComboBox()
+        mode.addItems(["Move", "Rotate"])
+        form.addRow("גיזמו", mode)
+        axis = QComboBox()
+        axis.addItems(["X", "Y", "Z"])
+        form.addRow("ציר Flip / Mirror", axis)
+        for label, mirror in (("Flip 180°", False), ("Mirror", True)):
+            button = QPushButton(label)
+            button.clicked.connect(lambda _checked=False, reflect=mirror: self._flip_reference(axis.currentIndex(), reflect))
+            form.addRow(button)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        def finish(result):
+            self._reference_transform_dialog = None
+            self._close_reference_gizmo()
+            if result != QDialog.DialogCode.Accepted:
+                self._set_reference_matrix(original)
+            self.plotter.render()
+
+        self._reference_transform_dialog = dialog
+        self._reference_gizmo_mode = mode
+        mode.currentTextChanged.connect(self._show_reference_gizmo)
+        dialog.finished.connect(finish)
+        dialog.finished.connect(dialog.deleteLater)
+        self._show_reference_gizmo()
+        dialog.adjustSize()
+        anchor = self.reference_panel.mapToGlobal(self.reference_panel.rect().topLeft())
+        available = self.screen().availableGeometry()
+        anchor.setX(max(available.left(), anchor.x() - dialog.width() - 8))
+        anchor.setY(max(available.top(), min(anchor.y(), available.bottom() - dialog.height())))
+        dialog.move(anchor)
+        dialog.show()
+
+    def _close_reference_gizmo(self):
+        gizmo = getattr(self, "_reference_gizmo", None)
+        if gizmo is not None:
+            gizmo.close()
+            self._reference_gizmo = None
+
+    def _show_reference_gizmo(self):
+        from .crown_gizmo import CrownGizmo
+
+        self._close_reference_gizmo()
+        actor = self.plotter.renderer.actors.get(self.active_reference)
+        if actor is not None and getattr(self, "_reference_transform_dialog", None) is not None:
+            self._reference_gizmo = CrownGizmo(self.plotter, actor, size_factor=.24, max_size=15.)
+            self._reference_gizmo.mode = self._reference_gizmo_mode.currentText()
+            self._reference_gizmo.draw()
+            self.plotter.render()
+
+    def _flip_reference(self, axis, mirror):
+        actor = self.plotter.renderer.actors.get(self.active_reference)
+        if actor is None:
+            return
+        center = np.asarray(actor.GetBounds()).reshape(3, 2).mean(axis=1)
+        factors = np.full(3, 1. if mirror else -1.)
+        factors[axis] *= -1
+        transform = np.eye(4)
+        transform[:3, :3] = np.diag(factors)
+        transform[:3, 3] = center - factors * center
+        self._set_reference_matrix(transform @ self.reference_models[self.active_reference][2])
+        self._show_reference_gizmo()
+
+    def _set_reference_matrix(self, matrix):
+        self.plotter.remove_actor("jaw_contacts", render=False)
+        name, surface, _ = self.reference_models[self.active_reference]
+        self.reference_models[self.active_reference] = (name, surface, matrix)
+        actor = self.plotter.renderer.actors.get(self.active_reference)
+        if actor is not None:
+            actor.user_matrix = matrix
+
+    def _draw_reference_stl(self):
+        colors = ("#f1ae67", "#78c6a2", "#8db5ff", "#db9acb")
+        for index, (key, (_, surface, matrix)) in enumerate(self.reference_models.items()):
+            if key not in self.plotter.renderer.actors:
+                actor = self.plotter.add_mesh(surface, name=key, color=colors[index % len(colors)],
+                                              opacity=self.jaw_opacity.get(key, 1.), pickable=False, reset_camera=False, render=False)
+                actor.user_matrix = matrix
+                actor.SetVisibility(key not in self.hidden_jaws)
+        if getattr(self, "_reference_transform_dialog", None) is not None:
+            self._show_reference_gizmo()
+
+    def _select_reference(self):
+        choices = {name: key for key, (name, _, _) in self.reference_models.items()}
+        if not choices:
+            return False
+        if len(choices) == 1:
+            self.active_reference = next(iter(choices.values()))
+            return True
+        labels = list(choices)
+        current = next((index for index, label in enumerate(labels)
+                        if choices[label] == self.active_reference), 0)
+        label, accepted = QInputDialog.getItem(self, "מודלים נוספים", "בחר מודל", labels, current, False)
+        if accepted:
+            self.active_reference = choices[label]
+        return accepted
+
+    def _remove_reference_stl(self):
+        self.plotter.remove_actor("jaw_contacts", render=False)
+        dialog = getattr(self, "_reference_transform_dialog", None)
+        if dialog is not None:
+            dialog.reject()
+        if self._select_reference():
+            del self.reference_models[self.active_reference]
+            self.jaw_opacity.pop(self.active_reference, None)
+            self.hidden_jaws.discard(self.active_reference)
+            self.plotter.remove_actor(self.active_reference)
+            self.active_reference = next(iter(self.reference_models), None)
+        self.reference_rotate.setEnabled(bool(self.reference_models))
+        self.reference_remove.setEnabled(bool(self.reference_models))
+        if not self.reference_models:
+            self._set_jaw_visible(None, True)
+        self._refresh_reference_panel()
 
     def _add_settings_section(self, section_layout, key, title, *, expanded=False):
         header = QToolButton()
@@ -2449,14 +2994,15 @@ class MainWindow(QMainWindow):
             if event.button() == Qt.MouseButton.LeftButton:
                 self._pick_tooth_anchor(event.position())
                 return True
-        if in_view and self._crown_gizmo is not None:
-            gizmo = self._crown_gizmo
+        if in_view and (gizmo := self._crown_gizmo or getattr(self, "_reference_gizmo", None)) is not None:
             kind = event.type()
             if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
                 if gizmo.begin(self._event_to_display(event.position())):
                     return True
             elif gizmo.drag is not None and kind == QEvent.Type.MouseMove:
                 gizmo.move(self._event_to_display(event.position()))
+                if gizmo is getattr(self, "_reference_gizmo", None):
+                    self._set_reference_matrix(gizmo.crown_actor.user_matrix.copy())
                 return True
             elif gizmo.drag is not None and kind == QEvent.Type.MouseButtonRelease:
                 gizmo.draw()
@@ -4776,7 +5322,7 @@ class MainWindow(QMainWindow):
             return
         self.start_batch(paths)
 
-    def start_batch(self, paths, *, destination=None, settings=None, watch_root=None, watch_jobs=None) -> None:
+    def start_batch(self, paths, *, destination=None, settings=None, watch_root=None, watch_jobs=None, resume=None) -> None:
         if self.busy or self.batch_thread is not None:
             return
         destination = destination or QFileDialog.getExistingDirectory(self, "Select output folder for this batch")
@@ -4788,7 +5334,7 @@ class MainWindow(QMainWindow):
         self.batch_thread = QThread(self)
         self.batch_worker = BatchWorker(
             paths, destination, settings or self._settings(batch=True), catalog=self.catalog,
-            watch_root=watch_root, watch_jobs=watch_jobs,
+            watch_root=watch_root, watch_jobs=watch_jobs, resume=resume,
         )
         self.batch_worker.moveToThread(self.batch_thread)
         self.batch_thread.started.connect(self.batch_worker.run)
@@ -4858,7 +5404,8 @@ class MainWindow(QMainWindow):
         except (OSError, sqlite3.Error):
             watch_reports = []
         entries = saved_batches(root, last_report=last_report,
-                                recent_reports=[*self._recent_batch_reports(), *watch_reports], skipped=skipped)
+                                recent_reports=[*self._recent_batch_reports(), *watch_reports], skipped=skipped,
+                                additional_roots=(legacy_reports_folder(),))
         dialog = QDialog(self)
         dialog.setWindowTitle("Open saved Batch")
         dialog.resize(850, 420)
@@ -4883,7 +5430,8 @@ class MainWindow(QMainWindow):
             prepared = run.prepared_items
             values = (
                 time.strftime("%d/%m/%Y  %H:%M", time.localtime(updated)),
-                Path(run.items[0].source).name, len(run.items),
+                Path(run.items[0].source if run.items else run.pending_sources[0]).name,
+                len(run.items) + len(run.pending_sources),
                 sum(1 for item in prepared if not item.review and not item.exported),
                 sum(1 for item in prepared if item.review),
                 sum(1 for item in run.items if item.error),
@@ -5068,7 +5616,7 @@ class MainWindow(QMainWindow):
     def _open_engraving_draft(self):
         if self.busy:
             return
-        entries = saved_batches(reports_folder(), drafts=True)
+        entries = saved_batches(reports_folder(), drafts=True, additional_roots=(legacy_reports_folder(),))
         if not entries:
             QMessageBox.information(self, "Engraving draft", "There are no engraving drafts awaiting approval.")
             return
@@ -5473,7 +6021,7 @@ class MainWindow(QMainWindow):
             else:
                 self.statusBar().showMessage(f"מקרה הבדיקה נשמר: {path}")
 
-    def _show_catalog(self):
+    def _show_catalog(self, *, reference=False):
         dialog = QDialog(self)
         dialog.setWindowTitle("Model catalog")
         dialog.resize(820, 420)
@@ -5496,16 +6044,27 @@ class MainWindow(QMainWindow):
         table.horizontalHeaderItem(1).setToolTip("היום שבו קובץ הסריקה נקלט בתיקייה. מחוץ למעקב משמש תאריך יצירת הקובץ.")
         table.horizontalHeaderItem(4).setToolTip("מועד שמירת המודל המאומת בקטלוג.")
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection if reference
+                               else QTableWidget.SelectionMode.ExtendedSelection)
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         layout.addWidget(table)
         buttons = QHBoxLayout()
         edit = QPushButton("Edit details…")
         open_model = QPushButton("Open model")
+        open_pair = QPushButton("פתח זוג לסתות…")
+        save_pair = QPushButton("שמור זוג")
+        open_pair.setToolTip("בחר שתי שורות באמצעות Ctrl ולחיצה, או שורה אחת לחיפוש התאמה אוטומטי.")
         restore = QPushButton("Restore STL…")
         delete = QPushButton("מחיקה מהקטלוג…")
         open_storage = QPushButton("Open storage folder")
+        if reference:
+            dialog.setWindowTitle("בחר מודל נוסף מהקטלוג")
+            open_model.setText("הוסף מודל")
+            for button in (open_pair, save_pair, edit, restore, delete, open_storage):
+                button.hide()
         buttons.addWidget(open_model)
+        buttons.addWidget(open_pair)
+        buttons.addWidget(save_pair)
         buttons.addWidget(edit)
         buttons.addWidget(restore)
         buttons.addWidget(delete)
@@ -5529,10 +6088,25 @@ class MainWindow(QMainWindow):
                     table.setItem(index, column, QTableWidgetItem(value))
             if rows:
                 table.selectRow(0)
-            edit.setEnabled(bool(rows))
-            restore.setEnabled(bool(rows))
-            delete.setEnabled(bool(rows))
-            open_model.setEnabled(bool(rows) and not self.busy)
+            update_catalog_actions()
+
+        def update_catalog_actions():
+            count = len(table.selectionModel().selectedRows())
+            for button in (edit, restore, delete):
+                button.setEnabled(count == 1)
+            open_model.setEnabled(count == 1 and not self.busy)
+            open_pair.setEnabled(count in (1, 2))
+            save_pair.setEnabled(count == 2)
+
+        def limit_catalog_selection(selected, _deselected):
+            selection = table.selectionModel()
+            excess = len(selection.selectedRows()) - 2
+            if excess > 0:
+                additions = sorted({index.row() for index in selected.indexes()}, reverse=True)
+                for row in additions[:excess]:
+                    selection.select(table.model().index(row, 0),
+                                     QItemSelectionModel.SelectionFlag.Deselect | QItemSelectionModel.SelectionFlag.Rows)
+            update_catalog_actions()
 
         def refresh():
             catalog_rows[:] = self.catalog.models()
@@ -5612,11 +6186,75 @@ class MainWindow(QMainWindow):
 
         def choose_model():
             nonlocal selected_model
-            if not self.busy and table.currentRow() >= 0:
+            if not self.busy and len(table.selectionModel().selectedRows()) == 1 and table.currentRow() >= 0:
                 selected_model = rows[table.currentRow()]
                 dialog.accept()
 
+        def choose_pair():
+            selected = table.selectionModel().selectedRows()
+            if len(selected) > 2:
+                QMessageBox.information(dialog, "תצוגת סגר", "בחר לסת עליונה אחת ולסת תחתונה אחת.")
+                return
+            if len(selected) == 2:
+                models = [rows[index.row()] for index in selected]
+                if {model["jaw"] for model in models} != {"upper", "lower"}:
+                    QMessageBox.information(dialog, "תצוגת סגר", "יש לבחור לסת עליונה אחת ולסת תחתונה אחת.")
+                    return
+                pair = {model["jaw"]: model for model in models}
+                sources = [model["source"] for model in models]
+                if all(sources) and Path(sources[0]).resolve() == Path(sources[1]).resolve():
+                    QMessageBox.information(dialog, "תצוגת סגר", "שתי הרשומות מצביעות על אותו קובץ סריקה.")
+                    return
+                dialog.accept()
+                self._open_occlusion_preview(pair)
+                return
+            if table.currentRow() < 0:
+                return
+            model = rows[table.currentRow()]
+            opposite = {"upper": "lower", "lower": "upper"}.get(model["jaw"])
+            by_id = {row["id"]: row for row in catalog_rows}
+            for upper, lower in self.catalog.jaw_pairs():
+                if model["id"] in (upper, lower) and upper in by_id and lower in by_id:
+                    dialog.accept()
+                    self._open_occlusion_preview({"upper": by_id[upper], "lower": by_id[lower]})
+                    return
+            if opposite is None or not model["scan_date"]:
+                QMessageBox.information(dialog, "תצוגת סגר", "נדרשים סוג לסת ותאריך.")
+                return
+            matches = {}
+            for candidate in catalog_rows:
+                if (candidate["jaw"] == opposite and candidate["scan_date"] == model["scan_date"]
+                        and all((candidate[key] or "").strip().casefold() == (model[key] or "").strip().casefold()
+                                for key in ("patient", "clinic"))):
+                    matches[f"{candidate['filename']} · {candidate['id']}"] = candidate
+            if not matches:
+                QMessageBox.information(dialog, "תצוגת סגר", "לא נמצאה סריקה של הלסת הנגדית עם אותו שם, תאריך ומרפאה. אפשר לבחור אותה ידנית דרך תצוגת סגר בתפריט File.")
+                return
+            source = next(iter(matches))
+            if len(matches) > 1:
+                source, accepted = QInputDialog.getItem(dialog, "תצוגת סגר", "בחר את סריקת הלסת הנגדית", list(matches), editable=False)
+                if not accepted:
+                    return
+            dialog.accept()
+            self._open_occlusion_preview({model["jaw"]: model, opposite: matches[source]})
+
         open_model.clicked.connect(choose_model)
+        open_pair.clicked.connect(choose_pair)
+        def store_pair():
+            selected = [rows[index.row()] for index in table.selectionModel().selectedRows()]
+            pair = {row["jaw"]: row["id"] for row in selected}
+            if len(selected) != 2 or set(pair) != {"upper", "lower"}:
+                QMessageBox.information(dialog, "שמור זוג", "בחר לסת עליונה אחת ולסת תחתונה אחת.")
+                return
+            try:
+                self.catalog.save_jaw_pair(pair["upper"], pair["lower"])
+            except (ValueError, OSError, sqlite3.Error) as error:
+                QMessageBox.warning(dialog, "שמור זוג", str(error))
+            else:
+                self.statusBar().showMessage("זוג הלסתות נשמר בקטלוג.", 5000)
+
+        save_pair.clicked.connect(store_pair)
+        table.selectionModel().selectionChanged.connect(limit_catalog_selection)
         table.cellDoubleClicked.connect(choose_model)
         edit.clicked.connect(edit_details)
         delete.clicked.connect(delete_model)
@@ -5631,6 +6269,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Catalog", str(error))
             return
         if dialog.exec() and selected_model is not None:
+            if reference:
+                return selected_model
             self.load_scan(selected_model["source"], prepared=True, catalog_entry=(self.catalog, selected_model))
 
     @Slot()
@@ -5666,14 +6306,30 @@ class MainWindow(QMainWindow):
         ))
         export = box.addButton(f"Export {len(ready)} ready", QMessageBox.ButtonRole.AcceptRole) if ready else None
         inspect = box.addButton("Browse models and failures…", QMessageBox.ButtonRole.ActionRole) if browsable else None
+        failures = [item for item in browsable if item.error]
+        locate = box.addButton("Show failure on model…", QMessageBox.ButtonRole.ActionRole) if failures else None
         share = box.addButton("Save anonymous report…", QMessageBox.ButtonRole.ActionRole) if items else None
         open_folder = box.addButton("Open report folder", QMessageBox.ButtonRole.ActionRole)
         change_export = box.addButton("Change export folder…", QMessageBox.ButtonRole.ActionRole)
+        resume = (box.addButton(f"Resume {len(run.pending_sources)} pending", QMessageBox.ButtonRole.ActionRole)
+                  if run.pending_sources and run.settings and self.batch_thread is None else None)
         unarchived = [item for item in prepared if not item.review and item.catalog_id is None]
         archive = box.addButton("Archive ready models", QMessageBox.ButtonRole.ActionRole) if unarchived else None
         box.addButton(QMessageBox.StandardButton.Close)
         box.exec()
         chosen = box.clickedButton()
+        if locate is not None and chosen is locate:
+            choices = {f"{index + 1} · {Path(item.source).name}": item for index, item in enumerate(failures)}
+            label, accepted = next(iter(choices)), True
+            if len(choices) > 1:
+                label, accepted = QInputDialog.getItem(self, "Batch failure", "Choose model", list(choices), editable=False)
+            if accepted:
+                self._open_batch_model(run, choices[label])
+            return
+        if resume is not None and chosen is resume:
+            self.start_batch(run.pending_sources, destination=run.export_directory or run.folder.parent,
+                             settings=ModelSettings(**run.settings), resume=run)
+            return
         if chosen is change_export:
             folder = QFileDialog.getExistingDirectory(self, "Export folder for this Batch",
                                                       str(run.export_directory or run.folder.parent))
@@ -6664,6 +7320,12 @@ class MainWindow(QMainWindow):
                 positions = trimesh.transform_points(positions, self._rotation_transform())
             self.plotter.add_points(positions, name="failure_points", color="#e000ac", point_size=15,
                                     render_points_as_spheres=True, pickable=False, render=False)
+            if self.current_stage_name == "Last completed cut":
+                camera = self.plotter.camera
+                center = (positions.min(axis=0) + positions.max(axis=0)) * .5
+                offset = np.asarray(camera.position) - np.asarray(camera.focal_point)
+                camera.focal_point = tuple(center)
+                camera.position = tuple(center + offset)
 
     def _engraving_text(self):
         default = scan_details(self.source_path)[0] if self.source_path is not None else ""
@@ -7359,6 +8021,9 @@ class MainWindow(QMainWindow):
             render=False,
         )
         self.mesh_actor.GetProperty().SetInterpolationToPhong()
+        self.mesh_actor.prop.opacity = self.jaw_opacity[None]
+        self.mesh_actor.SetVisibility(None not in self.hidden_jaws)
+        self._draw_reference_stl()
         self.color_model.setEnabled(self._color_job is None)
         if not self._has_model_color(mesh) and (self._color_job is None or self._color_job[0] is not mesh):
             self.color_model.blockSignals(True)
@@ -7476,6 +8141,28 @@ class MainWindow(QMainWindow):
             text += "\n\n" + "\n".join(warnings)
         self.report_label.setText(text)
 
+    def _show_export_edges(self, data):
+        reopened = trimesh.load_mesh(BytesIO(data), file_type="stl")
+        counts = np.bincount(reopened.edges_unique_inverse)
+        kinds = ((counts == 1, "#ffbd49", "export_open_edges"),
+                 (counts > 2, "#ff5260", "export_shared_edges"))
+        if not any(mask.any() for mask, _, _ in kinds):
+            return
+        self._choose_stage("Printable model")
+        first = None
+        for mask, color, name in kinds:
+            if mask.any():
+                points = reopened.vertices[reopened.edges_unique[mask]].reshape(-1, 3)
+                self._draw_editor_overlay(name, pv.lines_from_points(points, close=False)
+                                          if len(points) == 2 else pv.line_segments_from_points(points), color, 6)
+                if first is None or name == "export_shared_edges":
+                    first = points[:2].mean(axis=0)
+        camera = self.plotter.camera
+        offset = np.asarray(camera.position) - np.asarray(camera.focal_point)
+        camera.focal_point = tuple(first)
+        camera.position = tuple(first + offset)
+        self.plotter.render()
+
     @Slot()
     def export_stl(self) -> None:
         if self.busy:
@@ -7486,6 +8173,8 @@ class MainWindow(QMainWindow):
         draft = self.result is None or bool(mesh.metadata.get("printable_open_draft"))
         model_type = mesh.metadata.get("model_type")
         repaired_export = False
+        for name in ("export_open_edges", "export_shared_edges"):
+            self.plotter.remove_actor(name, render=False)
         try:
             data = mesh.export(file_type="stl")
         except (ValueError, RuntimeError) as error:
@@ -7512,6 +8201,7 @@ class MainWindow(QMainWindow):
                     data, exported = repaired
                     repaired_export = True
                 else:
+                    self._show_export_edges(data)
                     choice = QMessageBox.question(
                         self, self._t("Export draft STL / ייצוא STL כטיוטה"),
                         f"{error}\n\n" + self._t(
@@ -7528,6 +8218,8 @@ class MainWindow(QMainWindow):
             check += "\n" + self._t("One shared edge repaired in the exported STL / קצה משותף אחד תוקן בקובץ המיוצא")
         if draft:
             check = self._t("Draft STL · printability not verified / טיוטת STL · תקינות להדפסה לא נבדקה")
+            if self.result is not None:
+                self._show_export_edges(data)
         elif model_type == "Hollow":
             from shapely.ops import nearest_points
             from experiments.approved_base_hollow import hollow_base_contours

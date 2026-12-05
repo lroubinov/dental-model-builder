@@ -24,6 +24,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Get-Content "$env:RUNNER_TEMP\recognition\setup.log" -Tail 70; exit 1 }
           & "$env:RUNNER_TEMP\recognition\DentalModelSeg\Scripts\python.exe" dental_model_builder/_tooth_inference.py --help
       - run: python -m pip wheel . --no-deps -w dist
+      - name: Bundle the Windows Python installer
+        shell: pwsh
+        run: |
+          $file = Join-Path $PWD 'dist/python-bootstrap.exe'
+          Invoke-WebRequest 'https://www.python.org/ftp/python/3.13.11/python-3.13.11-amd64.exe' -OutFile $file
+          $signature = Get-AuthenticodeSignature $file
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Python Software Foundation') {
+            throw 'Python installer signature verification failed'
+          }
       - name: Build Windows Setup
         shell: pwsh
         run: |
@@ -32,7 +41,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: dental-model-builder-windows
-          path: dist/
+          path: |
+            dist/*.whl
+            dist/DentalModelBuilder-Setup.exe
   release:
     needs: test
     if: startsWith(github.ref, 'refs/tags/v')
