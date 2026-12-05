@@ -310,6 +310,8 @@ class LoadWorker(QObject):
                         mesh.metadata.update(json.loads(entry["engraving_geometry"]))
                     mesh.metadata["catalog_filename"] = entry["filename"]
                     mesh.metadata["catalog_patient"] = entry["patient"]
+                    mesh.metadata["catalog_model_id"] = entry["id"]
+                    mesh.metadata["catalog_jaw"] = entry["jaw"]
                 self.progress.emit("Checking prepared model", 55)
                 report = MeshReport.from_mesh(mesh)
                 if not mesh.is_volume or report.components != 1:
@@ -1534,13 +1536,15 @@ class MainWindow(QMainWindow):
         self.print_support_button.clicked.connect(self._open_print_support)
         tools(self.print_support_button, self.undo_edit_button, self.redo_edit_button, self.reset_edit_button)
         self.reference_models = {}
+        self.reference_export_meshes = {}
+        self.articulator_key = None
         self.jaw_opacity = {None: 1.}
         self.hidden_jaws = set()
         self.active_reference = None
         self.reference_serial = 0
         reference_add = mesh_tool_button("הוסף מודל נוסף", "arch_add")
         reference_add.clicked.connect(self._add_reference_stl)
-        self.reference_rotate = mesh_tool_button("מקם את המודל הנוסף", "arch_rotate")
+        self.reference_rotate = mesh_tool_button("מקם את המודל הנוסף", "model_move")
         self.reference_rotate.clicked.connect(self._rotate_reference_stl)
         self.reference_remove = mesh_tool_button("הסר את המודל הנוסף", "arch_remove")
         self.reference_remove.clicked.connect(self._remove_reference_stl)
@@ -1561,6 +1565,9 @@ class MainWindow(QMainWindow):
         opening.clicked.connect(self._open_reference_jaw)
         reference_tools.addWidget(contacts)
         reference_tools.addWidget(opening)
+        connector = mesh_tool_button("הוסף Articulator", "arch_pair")
+        connector.clicked.connect(self._add_articulator)
+        reference_tools.addWidget(connector)
         tools_layout.addStretch(1)
         self.plotter = QtInteractor(preview)
         self.plotter.interactor.setMouseTracking(True)
@@ -1570,6 +1577,11 @@ class MainWindow(QMainWindow):
         self._set_preview_lights()
         self.plotter.add_axes(line_width=2, color="#314b5c")
         self.plotter.enable_anti_aliasing("fxaa")
+        self.articulator_hint = QLabel()
+        self.articulator_hint.setWordWrap(True)
+        self.articulator_hint.setStyleSheet("background: #354b57; color: white; padding: 8px; font-weight: 600;")
+        self.articulator_hint.hide()
+        preview_layout.addWidget(self.articulator_hint)
         preview_layout.addWidget(self.plotter.interactor, 1)
         self.view_cube = ViewCube(self.plotter, self._home_camera)
         self.cleanup_status.setWordWrap(True)
@@ -1696,7 +1708,31 @@ class MainWindow(QMainWindow):
     def _home_camera(self):
         if self.mesh_actor is not None:
             self.plotter.view_vector((1., -1.4, 0.7), viewup=(0., 0., 1.), render=False)
+            pair = getattr(self, "_displayed_catalog_pair", None)
+            if (pair and self.current_preview_mesh is not None
+                    and self.current_preview_mesh.metadata.get("catalog_model_id") == pair[0]):
+                self._orient_pair_camera(pair[1], pair[2])
             self.plotter.reset_camera()
+
+    def _orient_pair_camera(self, partner_key, main_is_upper):
+        partner = self.plotter.renderer.actors.get(partner_key)
+        if partner is None or self.mesh_actor is None:
+            return
+        upper, lower = (self.mesh_actor, partner) if main_is_upper else (partner, self.mesh_actor)
+        up = np.asarray(upper.GetCenter()) - np.asarray(lower.GetCenter())
+        length = np.linalg.norm(up)
+        if length <= 1e-6:
+            return
+        up /= length
+        view = -np.asarray(self.plotter.camera.direction)
+        view -= up * (view @ up)
+        if np.linalg.norm(view) < .1:
+            view = np.eye(3)[np.argmin(np.abs(up))]
+            view -= up * (view @ up)
+        center = (np.asarray(upper.GetCenter()) + np.asarray(lower.GetCenter())) * .5
+        distance = max(1., self.plotter.camera.distance)
+        self.plotter.camera_position = (center + distance * view / np.linalg.norm(view), center, up)
+        self.plotter.renderer.reset_camera_clipping_range()
 
     @Slot()
     def _open_occlusion_preview(self, pair=None):
@@ -1773,6 +1809,10 @@ class MainWindow(QMainWindow):
         for key, title in [(None, "מודל ראשי"), *((key, item[0]) for key, item in self.reference_models.items())]:
             row = QHBoxLayout()
             visible = QCheckBox("הצג")
+            visible.setStyleSheet(
+                "QCheckBox::indicator { width: 13px; height: 13px; border: 1px solid #75818b; border-radius: 3px; background: #353d43; }"
+                "QCheckBox::indicator:checked { background: #ef5350; border-color: #ff8a80; }"
+            )
             visible.setChecked(key not in self.hidden_jaws)
             visible.toggled.connect(lambda checked, model=key: self._set_jaw_visible(model, checked))
             opacity = QSlider(Qt.Orientation.Horizontal)
@@ -1861,29 +1901,68 @@ class MainWindow(QMainWindow):
         if existing is not None:
             existing.raise_()
             return
-        if not self._select_reference():
+        if not self._select_reference(exclude=self.articulator_key):
             return
-        actor = self.plotter.renderer.actors.get(self.active_reference)
+        reference_key = self.active_reference
+        partner = self.plotter.renderer.actors.get(reference_key)
+        pair = getattr(self, "_displayed_catalog_pair", None)
+        main_moves = bool(pair and pair[1] == reference_key and not pair[2]
+                          and self.current_preview_mesh is not None
+                          and self.current_preview_mesh.metadata.get("catalog_model_id") == pair[0])
+        actor = self.mesh_actor if main_moves else partner
+        fixed_actor = partner if main_moves else self.mesh_actor
         if actor is None:
             return
         self.plotter.remove_actor("jaw_contacts", render=False)
         original = actor.user_matrix.copy()
         bounds = np.asarray(actor.GetBounds()).reshape(3, 2)
         pivot = bounds.mean(axis=1)
+        hinge = None
+        connector_actor = None
+        moving_half = None
+        connector_pose = None
+        if self.articulator_key in self.reference_models:
+            from .articulator import connector_hinge
+
+            connector = self.reference_export_meshes[self.articulator_key]
+            connector_pose = self.reference_models[self.articulator_key][2]
+            pivot, hinge = connector_hinge(connector, connector_pose)
+            halves = connector.split(only_watertight=False)
+            connector_actor = self.plotter.renderer.actors.get(self.articulator_key)
+            if connector_actor is not None and len(halves) == 2:
+                world = trimesh.transform_points([part.center_mass for part in halves], connector_pose)
+                if fixed_actor is not None:
+                    gap = np.asarray(actor.GetCenter()) - np.asarray(fixed_actor.GetCenter())
+                    moving_index = int(np.argmax(world @ gap))
+                else:
+                    moving_index = int(np.argmin(np.linalg.norm(world - actor.GetCenter(), axis=1)))
+                connector_actor.VisibilityOff()
+                for index, part in enumerate(halves):
+                    half = self.plotter.add_mesh(_model_preview(part), name=f"opening_connector_{index}",
+                                                 color=connector_actor.prop.color,
+                                                 opacity=connector_actor.prop.opacity,
+                                                 pickable=False, reset_camera=False, render=False)
+                    half.user_matrix = connector_pose
+                    half.SetVisibility(self.articulator_key not in self.hidden_jaws)
+                    if index == moving_index:
+                        moving_half = half
         key = self.active_reference
         from hashlib import sha256
 
         filename = self.reference_models[key][0].split(" · ", 1)[-1]
         setting = "reference_hinge/" + sha256(filename.encode("utf-8")).hexdigest()
         saved = self.settings_store.value(setting, [], type=list)
-        if len(saved) == 4:
+        if hinge is None and len(saved) == 4:
             pivot = np.asarray(saved[:3], dtype=float)
         dialog = QDialog(self)
         dialog.setWindowTitle("הדמיית פתיחת לסת")
         form = QFormLayout(dialog)
         axis = QComboBox(dialog)
         axis.addItems(["X", "Y", "Z"])
-        if len(saved) == 4:
+        if hinge is not None:
+            axis.clear()
+            axis.addItem("ציר המחבר")
+        elif len(saved) == 4:
             axis.setCurrentIndex(int(saved[3]))
         form.addRow("ציר סיבוב", axis)
         for coordinate, label in enumerate("XYZ"):
@@ -1893,16 +1972,27 @@ class MainWindow(QMainWindow):
             field.valueChanged.connect(lambda value, index=coordinate: set_pivot(index, value))
             form.addRow(f"מרכז ציר {label} (מ״מ)", field)
         opening = QSlider(Qt.Orientation.Horizontal, dialog)
-        opening.setRange(-35, 35)
+        opening.setRange(0, 35)
         form.addRow("זווית פתיחה", opening)
 
         def update():
-            current = self.plotter.renderer.actors.get(key)
+            current = self.mesh_actor if main_moves else self.plotter.renderer.actors.get(key)
             if current is None:
                 return
+            rotation_axis = hinge if hinge is not None else np.eye(3)[axis.currentIndex()]
+            moving_center = bounds.mean(axis=1)
+            fixed_center = np.asarray(fixed_actor.GetCenter()) if fixed_actor is not None else pivot
+            direction = -1. if np.dot(np.cross(rotation_axis, moving_center - pivot),
+                                      moving_center - fixed_center) < 0. else 1.
             transform = trimesh.transformations.rotation_matrix(
-                np.radians(opening.value()), np.eye(3)[axis.currentIndex()], point=pivot)
+                direction * np.radians(opening.value()), rotation_axis, point=pivot)
             current.user_matrix = transform @ original
+            if moving_half is not None:
+                moving_half.user_matrix = transform @ connector_pose
+            if hinge is not None:
+                self.plotter.add_points(np.asarray([pivot]), name="articulator_hinge_pivot",
+                                        color="#ff4658", point_size=13, render_points_as_spheres=True,
+                                        pickable=False, reset_camera=False, render=False)
             self.plotter.render()
 
         def set_pivot(index, value):
@@ -1913,10 +2003,16 @@ class MainWindow(QMainWindow):
         opening.valueChanged.connect(update)
         def finish():
             self._reference_opening_dialog = None
-            self.settings_store.setValue(setting, [*map(float, pivot), axis.currentIndex()])
-            current = self.plotter.renderer.actors.get(key)
+            self.plotter.remove_actor("articulator_hinge_pivot", render=False)
+            for index in (0, 1):
+                self.plotter.remove_actor(f"opening_connector_{index}", render=False)
+            if connector_actor is not None:
+                connector_actor.SetVisibility(self.articulator_key not in self.hidden_jaws)
+            if hinge is None:
+                self.settings_store.setValue(setting, [*map(float, pivot), axis.currentIndex()])
+            current = self.mesh_actor if main_moves else self.plotter.renderer.actors.get(key)
             if current is not None:
-                current.user_matrix = self.reference_models[key][2]
+                current.user_matrix = original
             self.plotter.render()
 
         self._reference_opening_dialog = dialog
@@ -1924,10 +2020,14 @@ class MainWindow(QMainWindow):
         dialog.finished.connect(dialog.deleteLater)
         dialog.move(self.reference_dock.pos() - QPoint(dialog.sizeHint().width() + 8, 0))
         dialog.show()
+        if hinge is not None:
+            update()
 
     def _add_reference_stl(self):
         from .occlusion_view import load_scan_for_comparison, source_to_printable
 
+        if not any(key != self.articulator_key for key in self.reference_models) and self._add_catalog_partner():
+            return
         choices = ["Batch", "קטלוג", "חיפוש במחשב"]
         source, accepted = QInputDialog.getItem(self, "הוסף מודל נוסף", "בחר מקור", choices, editable=False)
         if not accepted:
@@ -1970,7 +2070,8 @@ class MainWindow(QMainWindow):
                 path, _ = QFileDialog.getOpenFileName(self, "הוסף מודל נוסף", "", "STL (*.stl)")
             if not path:
                 return
-            surface = _model_preview(added if source == choices[0] else load_scan_for_comparison(path))
+            mesh = added if source == choices[0] else load_scan_for_comparison(path)
+            surface = _model_preview(mesh)
         except (OSError, ValueError, RuntimeError) as error:
             QMessageBox.warning(self, "Add reference STL", str(error))
             return
@@ -1980,19 +2081,348 @@ class MainWindow(QMainWindow):
         filename = model["filename"] if source == choices[1] else Path(path).name
         if source == choices[2] and self.current_stage_name == "Loaded scan" and self.mesh_actor is not None:
             matrix = self.mesh_actor.user_matrix.copy()
-        self._store_reference_surface(filename, surface, matrix)
+        self._store_reference_surface(filename, surface, matrix, mesh=mesh)
         self._refresh_reference_panel()
         if self.current_preview_mesh is None:
             self.plotter.reset_camera()
         self.plotter.render()
 
-    def _store_reference_surface(self, filename, surface, matrix):
+    def _add_catalog_partner(self, requested_pair=None):
+        from .occlusion_view import load_scan_for_comparison, source_to_printable
+
+        mesh = self.current_preview_mesh
+        model_id = mesh.metadata.get("catalog_model_id") if mesh is not None else None
+        if model_id is None:
+            return False
+        try:
+            pair = requested_pair or next((pair for pair in self.catalog.jaw_pairs() if model_id in pair), None)
+            if pair is None:
+                return False
+            upper, lower = pair
+            partner_id = lower if model_id == upper else upper
+            partner = next((row for row in self.catalog.models() if row["id"] == partner_id), None)
+            if partner is None:
+                return False
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+            QMessageBox.warning(self, "הוספת הלסת המקושרת", str(error))
+            return True
+        source_path = self.source_path
+
+        def load_partner():
+            added = load_scan_for_comparison(BytesIO(self.catalog.read_stl(partner)))
+            added.metadata["catalog_jaw"] = partner["jaw"]
+            if partner.get("engraving_geometry"):
+                added.metadata.update(json.loads(partner["engraving_geometry"]))
+            pose = self.catalog.jaw_pair_pose(upper, lower)
+            matrix = np.eye(4)
+            aligned = False
+            if pose is not None:
+                matrix = np.asarray(pose, dtype=float)
+                if model_id == lower:
+                    matrix = np.linalg.inv(matrix)
+                aligned = True
+            elif source_path and source_path.is_file() and partner["source"] and Path(partner["source"]).is_file():
+                try:
+                    main_frame = source_to_printable(load_scan_for_comparison(source_path), mesh)
+                    partner_frame = source_to_printable(load_scan_for_comparison(partner["source"]), added)
+                    matrix = main_frame @ np.linalg.inv(partner_frame)
+                    aligned = True
+                except (OSError, ValueError, RuntimeError, np.linalg.LinAlgError):
+                    logging.getLogger(__name__).info("Could not recover catalog jaw pose", exc_info=True)
+            return added, _model_preview(added), matrix, aligned
+
+        def show_partner(result):
+            if self.current_preview_mesh is not mesh:
+                return
+            added, surface, matrix, aligned = result
+            transform_dialog = getattr(self, "_reference_transform_dialog", None)
+            if transform_dialog is not None:
+                transform_dialog.reject()
+            self._store_reference_surface(partner["filename"], surface, matrix, mesh=added)
+            self._refresh_reference_panel()
+            if aligned:
+                self._displayed_catalog_pair = model_id, self.active_reference, model_id == upper
+                self._orient_pair_camera(self.active_reference, model_id == upper)
+            self.plotter.render()
+            if not aligned:
+                self.statusBar().showMessage("הלסת המקושרת נטענה מהגיבוי. המנח היחסי לא אומת.", 9000)
+
+        self._run_reference_task("טוען וממקם את הלסת השנייה…", load_partner, show_partner)
+        return True
+
+    def _run_reference_task(self, label, work, complete):
+        if getattr(self, "_reference_task", None) is not None:
+            return
+        progress = QProgressBar(self)
+        progress.setRange(0, 0)
+        progress.setFixedWidth(120)
+        progress.setToolTip(label)
+        self.statusBar().addPermanentWidget(progress)
+        self.statusBar().showMessage(label)
+        pool = ThreadPoolExecutor(max_workers=1)
+        future = pool.submit(work)
+        timer = QTimer(self)
+        self._reference_task = timer
+
+        def poll():
+            if not future.done():
+                return
+            timer.stop()
+            timer.deleteLater()
+            self._reference_task = None
+            pool.shutdown(wait=False)
+            self.statusBar().removeWidget(progress)
+            progress.deleteLater()
+            self.statusBar().clearMessage()
+            try:
+                complete(future.result())
+            except Exception as error:
+                QMessageBox.warning(self, label, str(error))
+
+        timer.timeout.connect(poll)
+        timer.start(60)
+
+    def _open_catalog_pair_in_workspace(self, pair):
+        upper = pair["upper"]
+        if self.load_thread is not None and self.load_thread.isRunning():
+            return
+        self._pending_workspace_pair = upper["id"], pair["lower"]["id"]
+        self.load_scan(upper["source"], prepared=True, catalog_entry=(self.catalog, upper))
+
+    def _clear_workspace_references(self):
+        self._displayed_catalog_pair = None
+        for dialog_name in ("_reference_transform_dialog", "_reference_opening_dialog"):
+            dialog = getattr(self, dialog_name, None)
+            if dialog is not None:
+                dialog.reject()
+        self._articulator_placement = None
+        self.articulator_hint.hide()
+        for key in self.reference_models:
+            self.plotter.remove_actor(key, render=False)
+            self.jaw_opacity.pop(key, None)
+        self.reference_models.clear()
+        self.reference_export_meshes.clear()
+        self.hidden_jaws.clear()
+        self.articulator_key = self.active_reference = None
+        self._set_jaw_visible(None, True)
+        self.reference_rotate.setEnabled(False)
+        self.reference_remove.setEnabled(False)
+        self._refresh_reference_panel()
+
+    def _add_catalog_references(self, entries):
+        from .occlusion_view import load_scan_for_comparison, source_to_printable
+
+        current = self.current_preview_mesh
+
+        def load():
+            meshes = [load_scan_for_comparison(BytesIO(self.catalog.read_stl(entry))) for entry in entries]
+            for entry, mesh in zip(entries, meshes, strict=True):
+                mesh.metadata["catalog_jaw"] = entry["jaw"]
+                if entry.get("engraving_geometry"):
+                    mesh.metadata.update(json.loads(entry["engraving_geometry"]))
+            matrices = [np.eye(4) for _ in entries]
+            aligned = len(entries) == 1
+            if len(entries) == 2:
+                upper, lower = entries
+                pose = self.catalog.jaw_pair_pose(upper["id"], lower["id"])
+                if pose is None and all(entry["source"] and Path(entry["source"]).is_file() for entry in entries):
+                    try:
+                        upper_frame, lower_frame = (
+                            source_to_printable(load_scan_for_comparison(entry["source"]), mesh)
+                            for entry, mesh in zip(entries, meshes, strict=True)
+                        )
+                        pose = upper_frame @ np.linalg.inv(lower_frame)
+                    except (OSError, ValueError, RuntimeError, np.linalg.LinAlgError):
+                        logging.getLogger(__name__).info("Could not align the added catalog pair", exc_info=True)
+                if pose is not None:
+                    matrices[1] = np.asarray(pose, dtype=float)
+                    aligned = True
+            return [(mesh, _model_preview(mesh), matrix) for mesh, matrix in zip(meshes, matrices, strict=True)], aligned
+
+        def show(result):
+            if self.current_preview_mesh is not current:
+                return
+            models, aligned = result
+            for entry, (mesh, surface, matrix) in zip(entries, models, strict=True):
+                self._store_reference_surface(entry["filename"], surface, matrix, mesh=mesh)
+            self._refresh_reference_panel()
+            self.plotter.render()
+            if not aligned:
+                self.statusBar().showMessage("שתי הלסתות נוספו. המנח היחסי שלהן לא אומת.", 9000)
+
+        self._run_reference_task("טוען מודלים מהקטלוג…", load, show)
+
+    def _store_reference_surface(self, filename, surface, matrix, *, mesh=None):
         self.reference_serial += 1
         self.active_reference = f"reference_stl_{self.reference_serial}"
         self.reference_models[self.active_reference] = (f"{self.reference_serial} · {filename}", surface, matrix)
+        if mesh is not None:
+            self.reference_export_meshes[self.active_reference] = mesh
         self.reference_rotate.setEnabled(True)
         self.reference_remove.setEnabled(True)
         self._draw_reference_stl()
+
+    def _add_articulator(self):
+        from .occlusion_view import load_scan_for_comparison
+
+        if self.current_stage_name != "Printable model" or not any(
+                key != self.articulator_key for key in self.reference_export_meshes):
+            self.statusBar().showMessage("פתח שני מודלים להדפסה לפני הוספת המחבר.", 7000)
+            return
+        if self.articulator_key in self.reference_models:
+            self.statusBar().showMessage("המחבר כבר מוצג. אפשר למקם אותו עם הגיזמו.", 6000)
+            return
+        if not self._select_reference(exclude=self.articulator_key):
+            return
+        partner_key = self.active_reference
+        path = Path(__file__).resolve().parents[1] / "Articulator.stl"
+        if not path.is_file():
+            chosen, _ = QFileDialog.getOpenFileName(self, "בחר Articulator STL", "", "STL (*.stl)")
+            if not chosen:
+                return
+            path = Path(chosen)
+
+        def load():
+            mesh = load_scan_for_comparison(path)
+            return mesh, _model_preview(mesh)
+
+        def show(result):
+            mesh, surface = result
+            self._articulator_placement = (self.current_preview_mesh, path.name, mesh, surface, [], partner_key)
+            self.plotter.remove_actor("articulator_anchors", render=False)
+            self.articulator_hint.setText("Articulator 1/2 · במבט מאחור: Shift ולחיצה על הקצה השמאלי של בסיס הלסת הראשית.")
+            self.articulator_hint.show()
+
+        self._run_reference_task("טוען את המחבר…", load, show)
+
+    def _place_articulator(self, position):
+        from .articulator import connector_placement
+
+        target, name, mesh, surface, anchors, partner_key = self._articulator_placement
+        if target is not self.current_preview_mesh:
+            self._articulator_placement = None
+            self.articulator_hint.hide()
+            self.statusBar().clearMessage()
+            return
+        from vtkmodules.vtkRenderingCore import vtkCellPicker
+
+        picker = vtkCellPicker()
+        picker.PickFromListOn()
+        actors = [self.mesh_actor]
+        actors = [actor for actor in actors if actor is not None]
+        for actor in actors:
+            picker.AddPickList(actor)
+        pickable = [actor.GetPickable() for actor in actors]
+        try:
+            for actor in actors:
+                actor.PickableOn()
+            hit = picker.Pick(*self._event_to_display(position), 0., self.plotter.renderer)
+        finally:
+            for actor, enabled in zip(actors, pickable, strict=True):
+                actor.SetPickable(enabled)
+        if not hit:
+            return
+        point = np.asarray(picker.GetPickPosition())
+        self.plotter.add_points(np.asarray([*anchors, point]), name="articulator_anchors", color="#ff5260",
+                                point_size=14, render_points_as_spheres=True, pickable=False,
+                                reset_camera=False)
+        if not anchors:
+            anchors.append(point)
+            self.articulator_hint.setText("Articulator 2/2 · Shift ולחיצה על הקצה הימני של אותו בסיס. בחר נקודה בגובה דומה.")
+            return
+        partner = self.plotter.renderer.actors.get(partner_key)
+        if partner is None:
+            self._articulator_placement = None
+            self.articulator_hint.hide()
+            return
+        centers = [self.mesh_actor.GetCenter(), partner.GetCenter()]
+        bounds = (min(self.mesh_actor.GetBounds()[4], partner.GetBounds()[4]),
+                  max(self.mesh_actor.GetBounds()[5], partner.GetBounds()[5]))
+        try:
+            matrix = connector_placement(mesh, [anchors[0], point], centers, bounds)
+        except ValueError as error:
+            self.articulator_hint.setText(str(error))
+            return
+        self._articulator_placement = None
+        self.articulator_hint.hide()
+        dialog = getattr(self, "_reference_transform_dialog", None)
+        if dialog is not None:
+            dialog.reject()
+        self._store_reference_surface(name, surface, matrix, mesh=mesh)
+        self.articulator_key = self.active_reference
+        self._refresh_reference_panel()
+        self._rotate_reference_stl(key=self.articulator_key)
+        self.statusBar().showMessage("כוון את המחבר עם הגיזמו עד שכל חצי חופף ללסת שלו.", 9000)
+
+    def _export_reference_pair(self, *, common_frame, with_articulator):
+        from .articulator import engrave_connector, export_pair_geometry
+
+        if self.current_stage_name != "Printable model" or self.result is None:
+            QMessageBox.information(self, "ייצוא זוג", "פתח מודל להדפסה לפני ייצוא זוג.")
+            return
+        if not self._select_reference(exclude=self.articulator_key):
+            return
+        partner = self.reference_export_meshes.get(self.active_reference)
+        if partner is None:
+            QMessageBox.information(self, "ייצוא זוג", "טען את הלסת השנייה כמודל להדפסה.")
+            return
+        main = self.result.final_mesh.copy()
+        main_jaw = self._export_jaw_name(main, self.source_path)
+        partner_jaw = partner.metadata.get("catalog_jaw")
+        if main_jaw is None and partner_jaw in ("upper", "lower"):
+            main_jaw = "lower" if partner_jaw == "upper" else "upper"
+        if main_jaw is None:
+            role, accepted = QInputDialog.getItem(self, "ייצוא זוג", "סוג הלסת הראשית", ["UPPER", "LOWER"], editable=False)
+            if not accepted:
+                return
+            main_jaw = role.lower()
+        opposite = "lower" if main_jaw == "upper" else "upper"
+        folder = QFileDialog.getExistingDirectory(self, "בחר תיקיית ייצוא לזוג")
+        if not folder:
+            return
+        patient = self._export_patient_name(main)
+        suffix = "_ARTICULATE" if with_articulator else ""
+        outputs = [Path(folder) / f"{patient}_{role.upper()}{suffix}.stl" for role in (main_jaw, opposite)]
+        if any(path.exists() for path in outputs):
+            QMessageBox.warning(self, "ייצוא זוג", "קובצי היעד כבר קיימים. בחר שם זוג אחר.")
+            return
+        second = partner.copy()
+        partner_pose = self.reference_models[self.active_reference][2]
+        if common_frame or with_articulator:
+            second.apply_transform(partner_pose)
+        connector = None
+        connector_text = ""
+        if with_articulator:
+            connector = self.reference_export_meshes[self.articulator_key].copy()
+            connector_pose = self.reference_models[self.articulator_key][2].copy()
+            if QMessageBox.question(self, "Articulator", "לחרוט את שם המטופל על המחבר?") == QMessageBox.StandardButton.Yes:
+                connector_text = patient
+
+        def write_pair(data):
+            for path, content in zip(outputs, data, strict=True):
+                with path.open("xb") as stream:
+                    stream.write(content)
+            self.statusBar().showMessage("שני קובצי הלסתות נשמרו.", 7000)
+
+        output_transform = np.linalg.inv(partner_pose) if with_articulator and not common_frame else None
+
+        def build_export():
+            part = connector
+            if part is not None:
+                if connector_text:
+                    part = engrave_connector(part, connector_text)
+                part.apply_transform(connector_pose)
+            return export_pair_geometry(main, second, part, partner_output_transform=output_transform)
+
+        self._run_reference_task("בודק ומכין את הזוג להדפסה…",
+                                 build_export, write_pair)
+
+    def _export_patient_name(self, mesh):
+        patient = mesh.metadata.get("catalog_patient") or (scan_details(self.source_path)[0] if self.source_path else "")
+        return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", patient).strip(" .") or "model"
+
+    def _export_jaw_name(self, mesh, source):
+        return mesh.metadata.get("catalog_jaw") or (scan_details(source)[2] if source else None)
 
     def _choose_batch_reference(self):
         run = self.active_batch_review[0] if self.active_batch_review else self.batch_result
@@ -2010,11 +2440,13 @@ class MainWindow(QMainWindow):
         label, accepted = QInputDialog.getItem(self, "Batch", "בחר מודל", list(paths), editable=False)
         return paths[label] if accepted else None
 
-    def _rotate_reference_stl(self):
+    def _rotate_reference_stl(self, *, key=None):
         if getattr(self, "_reference_transform_dialog", None) is not None:
             self._reference_transform_dialog.raise_()
             return
-        if not self._select_reference():
+        if key is not None:
+            self.active_reference = key
+        elif not self._select_reference():
             return
         dialog = QDialog(self)
         dialog.setWindowTitle("מיקום המודל הנוסף")
@@ -2022,6 +2454,8 @@ class MainWindow(QMainWindow):
         original = self.reference_models[self.active_reference][2].copy()
         mode = QComboBox()
         mode.addItems(["Move", "Rotate"])
+        if self.active_reference == self.articulator_key:
+            mode.addItem("Scale")
         form.addRow("גיזמו", mode)
         axis = QComboBox()
         axis.addItems(["X", "Y", "Z"])
@@ -2103,9 +2537,10 @@ class MainWindow(QMainWindow):
                 actor.SetVisibility(key not in self.hidden_jaws)
         if getattr(self, "_reference_transform_dialog", None) is not None:
             self._show_reference_gizmo()
+        self._apply_reference_colors()
 
-    def _select_reference(self):
-        choices = {name: key for key, (name, _, _) in self.reference_models.items()}
+    def _select_reference(self, *, exclude=None):
+        choices = {name: key for key, (name, _, _) in self.reference_models.items() if key != exclude}
         if not choices:
             return False
         if len(choices) == 1:
@@ -2126,6 +2561,9 @@ class MainWindow(QMainWindow):
             dialog.reject()
         if self._select_reference():
             del self.reference_models[self.active_reference]
+            self.reference_export_meshes.pop(self.active_reference, None)
+            if self.articulator_key == self.active_reference:
+                self.articulator_key = None
             self.jaw_opacity.pop(self.active_reference, None)
             self.hidden_jaws.discard(self.active_reference)
             self.plotter.remove_actor(self.active_reference)
@@ -2977,6 +3415,18 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, watched, event):
         viewport = hasattr(self, "plotter") and watched is self.plotter.interactor
+        if (viewport and not self.busy and getattr(self, "_articulator_placement", None) is not None
+                and event.type() == QEvent.Type.MouseButtonPress
+                and event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+            if event.button() == Qt.MouseButton.RightButton:
+                self._articulator_placement = None
+                self.articulator_hint.hide()
+                self.plotter.remove_actor("articulator_anchors")
+                self.statusBar().clearMessage()
+                return True
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._place_articulator(event.position())
+                return True
         if (viewport and not self.busy and self._support_picker is not None
                 and event.type() == QEvent.Type.MouseButtonPress
                 and event.button() == Qt.MouseButton.LeftButton
@@ -6076,27 +6526,65 @@ class MainWindow(QMainWindow):
         layout.addLayout(buttons)
         rows = []
         catalog_rows = []
+        grouped_rows = {}
+        catalog_pairs = []
 
         def show_matches():
-            rows[:] = filter_models(catalog_rows, search.text(), jaw_filter.currentData(), clinic_filter.currentData())
-            model_count.setText(f"מוצגים {len(rows):,} מתוך {len(catalog_rows):,} מודלים")
+            matches = filter_models(catalog_rows, search.text(), jaw_filter.currentData(), clinic_filter.currentData())
+            rows.clear()
+            grouped_rows.clear()
+            by_id = {model["id"]: model for model in catalog_rows}
+            pairs_by_id = {}
+            if not reference and jaw_filter.currentData() is None:
+                for upper, lower in catalog_pairs:
+                    if upper in pairs_by_id or lower in pairs_by_id or upper not in by_id or lower not in by_id:
+                        continue
+                    pair = (by_id[upper], by_id[lower])
+                    pairs_by_id[upper] = pairs_by_id[lower] = pair
+            seen = set()
+            for model in matches:
+                if model["id"] in seen:
+                    continue
+                pair = pairs_by_id.get(model["id"])
+                if pair:
+                    grouped_rows[len(rows)] = pair
+                    seen.update(jaw["id"] for jaw in pair)
+                    model = pair[0]
+                rows.append(model)
+            model_count.setText(f"{len(rows):,} שורות · {len(catalog_rows):,} מודלים בקטלוג")
+            table.setRowCount(0)
             table.setRowCount(len(rows))
             for index, model in enumerate(rows):
+                pair = grouped_rows.get(index)
                 values = [model[key] or "" for key in ("patient", "scan_date", "jaw", "clinic", "processed_at", "model_type")]
-                values.append(f"{model['packed_size'] / 1e6:.2f} MB")
+                size = sum(jaw["packed_size"] for jaw in pair) if pair else model["packed_size"]
+                values.append(f"{size / 1e6:.2f} MB")
                 for column, value in enumerate(values):
                     table.setItem(index, column, QTableWidgetItem(value))
+                if pair:
+                    cell = QWidget(table)
+                    jaw_buttons = QHBoxLayout(cell)
+                    jaw_buttons.setContentsMargins(2, 0, 2, 0)
+                    for label, jaw in zip(("U", "L"), pair, strict=True):
+                        button = QToolButton(cell)
+                        button.setText(label)
+                        button.setToolTip(jaw["filename"])
+                        button.clicked.connect(lambda _checked=False, entry=jaw: accept_model(entry))
+                        jaw_buttons.addWidget(button)
+                    table.setCellWidget(index, 2, cell)
             if rows:
                 table.selectRow(0)
             update_catalog_actions()
 
         def update_catalog_actions():
-            count = len(table.selectionModel().selectedRows())
+            selected = table.selectionModel().selectedRows()
+            count = len(selected)
+            grouped = any(index.row() in grouped_rows for index in selected)
             for button in (edit, restore, delete):
-                button.setEnabled(count == 1)
+                button.setEnabled(count == 1 and not grouped)
             open_model.setEnabled(count == 1 and not self.busy)
-            open_pair.setEnabled(count in (1, 2))
-            save_pair.setEnabled(count == 2)
+            open_pair.setEnabled(count == 1 or (count == 2 and not grouped))
+            save_pair.setEnabled(count == 2 and not grouped)
 
         def limit_catalog_selection(selected, _deselected):
             selection = table.selectionModel()
@@ -6110,6 +6598,7 @@ class MainWindow(QMainWindow):
 
         def refresh():
             catalog_rows[:] = self.catalog.models()
+            catalog_pairs[:] = self.catalog.jaw_pairs()
             previous = clinic_filter.currentData()
             clinic_filter.blockSignals(True)
             clinic_filter.clear()
@@ -6184,14 +6673,28 @@ class MainWindow(QMainWindow):
                     QMessageBox.warning(dialog, "Catalog", str(error))
                 refresh()
 
-        def choose_model():
+        def accept_model(model):
             nonlocal selected_model
-            if not self.busy and len(table.selectionModel().selectedRows()) == 1 and table.currentRow() >= 0:
-                selected_model = rows[table.currentRow()]
+            if not self.busy:
+                selected_model = model
                 dialog.accept()
+
+        def choose_model():
+            if not self.busy and len(table.selectionModel().selectedRows()) == 1 and table.currentRow() >= 0:
+                pair = grouped_rows.get(table.currentRow())
+                if pair:
+                    label, accepted = QInputDialog.getItem(dialog, "פתח לסת", "בחר לסת", ["U", "L"], editable=False)
+                    if accepted:
+                        accept_model(pair[0 if label == "U" else 1])
+                else:
+                    accept_model(rows[table.currentRow()])
 
         def choose_pair():
             selected = table.selectionModel().selectedRows()
+            if len(selected) == 1 and (pair := grouped_rows.get(selected[0].row())):
+                dialog.accept()
+                self._open_catalog_pair_in_workspace({"upper": pair[0], "lower": pair[1]})
+                return
             if len(selected) > 2:
                 QMessageBox.information(dialog, "תצוגת סגר", "בחר לסת עליונה אחת ולסת תחתונה אחת.")
                 return
@@ -6206,7 +6709,7 @@ class MainWindow(QMainWindow):
                     QMessageBox.information(dialog, "תצוגת סגר", "שתי הרשומות מצביעות על אותו קובץ סריקה.")
                     return
                 dialog.accept()
-                self._open_occlusion_preview(pair)
+                self._open_catalog_pair_in_workspace(pair)
                 return
             if table.currentRow() < 0:
                 return
@@ -6216,7 +6719,7 @@ class MainWindow(QMainWindow):
             for upper, lower in self.catalog.jaw_pairs():
                 if model["id"] in (upper, lower) and upper in by_id and lower in by_id:
                     dialog.accept()
-                    self._open_occlusion_preview({"upper": by_id[upper], "lower": by_id[lower]})
+                    self._open_catalog_pair_in_workspace({"upper": by_id[upper], "lower": by_id[lower]})
                     return
             if opposite is None or not model["scan_date"]:
                 QMessageBox.information(dialog, "תצוגת סגר", "נדרשים סוג לסת ותאריך.")
@@ -6236,7 +6739,7 @@ class MainWindow(QMainWindow):
                 if not accepted:
                     return
             dialog.accept()
-            self._open_occlusion_preview({model["jaw"]: model, opposite: matches[source]})
+            self._open_catalog_pair_in_workspace({model["jaw"]: model, opposite: matches[source]})
 
         open_model.clicked.connect(choose_model)
         open_pair.clicked.connect(choose_pair)
@@ -6252,6 +6755,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(dialog, "שמור זוג", str(error))
             else:
                 self.statusBar().showMessage("זוג הלסתות נשמר בקטלוג.", 5000)
+                refresh()
 
         save_pair.clicked.connect(store_pair)
         table.selectionModel().selectionChanged.connect(limit_catalog_selection)
@@ -6271,7 +6775,17 @@ class MainWindow(QMainWindow):
         if dialog.exec() and selected_model is not None:
             if reference:
                 return selected_model
-            self.load_scan(selected_model["source"], prepared=True, catalog_entry=(self.catalog, selected_model))
+            if self.current_preview_mesh is not None:
+                current_id = self.current_preview_mesh.metadata.get("catalog_model_id")
+                if current_id is not None and selected_model["id"] != current_id:
+                    pair = next((pair for pair in self.catalog.jaw_pairs()
+                                 if set(pair) == {current_id, selected_model["id"]}), None)
+                    if pair is not None:
+                        self._add_catalog_partner(pair)
+                        return
+                self._add_catalog_references((selected_model,))
+            else:
+                self.load_scan(selected_model["source"], prepared=True, catalog_entry=(self.catalog, selected_model))
 
     @Slot()
     def show_batch_results(self) -> None:
@@ -6638,11 +7152,17 @@ class MainWindow(QMainWindow):
             if warning := mesh.metadata.pop("draft_baseline_warning", None):
                 warnings.append(warning)
             self.file_label.setText(f"{mesh.metadata.get('catalog_filename', path.name)}\n{len(mesh.faces):,} triangles")
+            pending = getattr(self, "_pending_workspace_pair", None)
+            self._pending_workspace_pair = None
+            if pending and mesh.metadata.get("catalog_model_id") == pending[0]:
+                self._clear_workspace_references()
             self._on_complete(PipelineResult(
                 stages={"Printable model": mesh}, report=report, warnings=warnings,
                 review_required=item.review if item else False, engraving_source=base,
                 auto_approved=item.auto_approved if item else False,
             ), archive=False)
+            if pending and mesh.metadata.get("catalog_model_id") == pending[0]:
+                QTimer.singleShot(0, lambda: self._add_catalog_partner(pending))
             return
         self.source_path = path
         self._load_engraving_name()
@@ -6677,6 +7197,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _on_load_failed(self, error: str) -> None:
+        self._pending_workspace_pair = None
         if self.pending_batch_review is not None and self.pending_batch_review[1].error:
             batch_review, self.pending_batch_review = self.pending_batch_review, None
             self.pending_source_path = None
@@ -7922,6 +8443,8 @@ class MainWindow(QMainWindow):
                 self._recognize_model_color, mesh, self._settings()))
             self._color_timer.start()
             return
+        if checked:
+            self._recognize_reference_colors()
         self._apply_model_color()
         self.plotter.render()
 
@@ -7947,6 +8470,8 @@ class MainWindow(QMainWindow):
                 self.plotter.render()
                 self.statusBar().showMessage("תצוגת צבע מוכנה", 3500)
         self.color_model.setEnabled(self.current_preview_mesh is not None)
+        if self.color_model.isChecked():
+            self._recognize_reference_colors()
 
     def _apply_model_color(self):
         from .model_color import crown_mask, dental_rgb
@@ -7978,6 +8503,57 @@ class MainWindow(QMainWindow):
         prop.SetSpecularPower(30 if enabled else 22)
         if self.sculpt_chunks is not None and self.sculpt_chunks.source is mapper.dataset:
             self.sculpt_chunks.update_style()
+        self._apply_reference_colors()
+
+    def _recognize_reference_colors(self):
+        missing = [(key, mesh) for key, mesh in self.reference_export_meshes.items()
+                   if key != self.articulator_key and not self._has_model_color(mesh)]
+        if not missing:
+            return
+        settings = self._settings()
+
+        def work():
+            results = []
+            for key, mesh in missing:
+                try:
+                    results.append((key, mesh, self._recognize_model_color(mesh, settings)))
+                except (ValueError, OSError, RuntimeError):
+                    logging.getLogger(__name__).info("Could not recognize reference teeth", exc_info=True)
+            return results
+
+        def apply(results):
+            for key, mesh, crowns in results:
+                if self.reference_export_meshes.get(key) is mesh:
+                    mesh.metadata["color_crown_cells"] = crowns
+            self._apply_reference_colors()
+            self.plotter.render()
+
+        self._run_reference_task("מזהה שיניים בלסת הנוספת לצביעה…", work, apply)
+
+    def _apply_reference_colors(self):
+        from .model_color import crown_mask, dental_rgb
+
+        for key, mesh in self.reference_export_meshes.items():
+            if key == self.articulator_key:
+                continue
+            actor = self.plotter.renderer.actors.get(key)
+            if actor is None:
+                continue
+            mapper = actor.mapper
+            enabled = self.color_model.isChecked() and self._has_model_color(mesh)
+            if enabled:
+                surface = mapper.dataset
+                if "Dental materials RGB" not in surface.point_data:
+                    points = np.asarray(surface.points)
+                    mask = crown_mask(points, mesh.metadata)
+                    if mask.any():
+                        surface.point_data["Dental materials RGB"] = dental_rgb(points, mask, mesh.metadata)
+                enabled = "Dental materials RGB" in surface.point_data
+                if enabled:
+                    mapper.SetScalarModeToUsePointFieldData()
+                    mapper.SelectColorArray("Dental materials RGB")
+                    mapper.SetColorModeToDirectScalars()
+            mapper.SetScalarVisibility(bool(enabled))
 
     def _display_mesh(self, mesh: trimesh.Trimesh, name: str, *, keep_camera=False) -> None:
         if self._support_dialog is not None and self.current_preview_mesh is not mesh:
@@ -8170,6 +8746,18 @@ class MainWindow(QMainWindow):
         mesh = self.result.final_mesh if self.result is not None else self.source_mesh
         if mesh is None:
             return
+        if (self.current_stage_name == "Printable model" and self.result is not None
+                and any(key != self.articulator_key for key in self.reference_export_meshes)):
+            options = ["המודל הראשי בלבד", "זוג במנח הנוכחי", "כל לסת במנח ההדפסה שלה"]
+            if self.articulator_key in self.reference_models:
+                options.extend(["זוג במנח הנוכחי עם Articulator", "כל לסת במנח שלה עם Articulator"])
+            choice, accepted = QInputDialog.getItem(self, "Export printable STL", "בחר מה לייצא", options, editable=False)
+            if not accepted:
+                return
+            if choice != options[0]:
+                index = options.index(choice)
+                self._export_reference_pair(common_frame=index in (1, 3), with_articulator=index >= 3)
+                return
         draft = self.result is None or bool(mesh.metadata.get("printable_open_draft"))
         model_type = mesh.metadata.get("model_type")
         repaired_export = False
@@ -8240,7 +8828,9 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Printability check", f"{check}\n{warning}")
                 return
         self.plotter.remove_actor("thin_hollow_rim", render=False)
-        stem = f"{self.source_path.stem}_printable.stl" if self.source_path else "printable_model.stl"
+        jaw = self._export_jaw_name(mesh, self.source_path)
+        stem = (f"{self._export_patient_name(mesh)}_{jaw.upper()}.stl" if jaw in ("upper", "lower")
+                else f"{self.source_path.stem}_printable.stl" if self.source_path else "printable_model.stl")
         if draft:
             stem = f"{self.source_path.stem if self.source_path else 'model'}_draft.stl"
         elif str(model_type).startswith("Standing "):

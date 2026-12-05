@@ -13,7 +13,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - run: python -m pip install ".[test]"
+      - name: Install tested Windows graphics stack
+        run: python -m pip install ".[test]" "vtk==9.6.2" "pyvista==0.48.4" "PySide6==6.11.2"
       - run: python -m pytest -q
       - name: Verify first-time tooth recognition installation on Windows
         if: startsWith(github.ref, 'refs/tags/v')
