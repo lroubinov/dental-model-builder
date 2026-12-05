@@ -85,8 +85,8 @@ def scan_details(source, watch_root=None):
         if len(relative.parts) > 1:
             clinic = relative.parts[0]
     name = source.stem
-    jaw_match = re.search(r"[ _-]*(upper|lower)[ _-]*jaw$", name, re.IGNORECASE)
-    jaw = jaw_match[1].lower() if jaw_match else None
+    jaw_match = re.search(r"(?:[ _-]*(upper|lower)[ _-]*jaw|[ _-]+(upper|lower))$", name, re.IGNORECASE)
+    jaw = (jaw_match[1] or jaw_match[2]).lower() if jaw_match else None
     if jaw_match:
         name = name[:jaw_match.start()]
     date = None
@@ -240,6 +240,30 @@ class Catalog:
             if len(upper) == len(lower) == 1:
                 self.save_jaw_pair(upper[0], lower[0])
 
+    @staticmethod
+    def _pair_unlinked_models(db, *, identity=None):
+        rows = db.execute("""SELECT m.id, m.source, m.patient, m.clinic, m.jaw,
+                    EXISTS(SELECT 1 FROM jaw_pairs p JOIN models u ON u.id=p.upper_id
+                           JOIN models l ON l.id=p.lower_id
+                           WHERE m.source IN (u.source, l.source)) AS linked
+                FROM models m WHERE m.jaw IN ('upper', 'lower') ORDER BY m.id DESC""")
+        groups = {}
+        for row in rows:
+            key = tuple(" ".join((row[field] or "").casefold().split()) for field in ("patient", "clinic"))
+            if row["linked"] or not key[0] or (identity is not None and key != identity):
+                continue
+            groups.setdefault(key, {}).setdefault(row["jaw"], {}).setdefault(row["source"], row["id"])
+        for jaws in groups.values():
+            upper, lower = jaws.get("upper", {}), jaws.get("lower", {})
+            if len(upper) == len(lower) == 1 and upper.keys() != lower.keys():
+                db.execute("INSERT OR IGNORE INTO jaw_pairs VALUES (?, ?)",
+                           (next(iter(upper.values())), next(iter(lower.values()))))
+
+    def pair_unlinked_models(self):
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._pair_unlinked_models(db)
+
     def jaw_pairs(self):
         with closing(self._connect()) as db:
             return [tuple(row) for row in db.execute("""SELECT upper_id, lower_id FROM jaw_pairs
@@ -309,6 +333,9 @@ class Catalog:
                 db.execute("""INSERT INTO model_engraving (model_id, geometry) VALUES (?, ?)
                     ON CONFLICT(model_id) DO UPDATE SET geometry=excluded.geometry""",
                     (model_id, json.dumps(geometry)))
+            if jaw and patient.strip():
+                identity = tuple(" ".join((value or "").casefold().split()) for value in (patient, clinic))
+                self._pair_unlinked_models(db, identity=identity)
             return model_id
 
     def update_pair_workspace(self, upper_id, lower_id, matrix, workspace, changes):

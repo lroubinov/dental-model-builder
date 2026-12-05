@@ -54,7 +54,7 @@ def stitch_patch(points, kept, replaced, patch):
     )
 
 
-def remesh_opening(mesh, rings, flat=False, *, boundary=None):
+def remesh_opening(mesh, rings, flat=False, *, boundary=None, diagnostics=None):
     from meshlib import mrmeshpy as mr, mrmeshnumpy as mn
     from .printable_edit import CutClosureError, reopen_junction_corners
 
@@ -80,7 +80,12 @@ def remesh_opening(mesh, rings, flat=False, *, boundary=None):
     ids, indices = np.unique(faces[roi], return_inverse=True)
     native = mn.meshFromFacesVerts(indices.reshape(-1, 3).astype(np.int32), vertices[ids])
     part = mr.MeshPart(native)
-    if native.topology.numValidFaces() != len(roi) or mr.findSelfCollidingTrianglesBS(part).any():
+    if native.topology.numValidFaces() != len(roi):
+        return None
+    collisions = mr.findSelfCollidingTrianglesBS(part)
+    if collisions.any():
+        if diagnostics is not None:
+            diagnostics["crossing_faces"] = collisions.count()
         return None
     targets = {tuple(sorted((a, b))) for ring in rings for a, b in zip(ring, np.roll(ring, -1))}
     tree = cKDTree(vertices[ids])

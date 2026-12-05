@@ -908,10 +908,11 @@ def _build_hole_patch(mesh, rings, *, hollow, flat, boundary, loops):
     rim_ids, rim_counts = np.unique(np.concatenate(rings), return_counts=True)
     junction_ids = rim_ids[rim_counts > 1]
     expected = len(boundary) - sum(map(len, rings))
+    diagnostics = {}
     if max(map(len, rings)) >= 128:
         from .local_hole_fill import remesh_opening
 
-        rebuilt = remesh_opening(mesh, rings, flat=flat, boundary=boundary)
+        rebuilt = remesh_opening(mesh, rings, flat=flat, boundary=boundary, diagnostics=diagnostics)
         if rebuilt is not None:
             # Detached one-triangle scraps near the repaired rim have no
             # enclosed volume and must not be filled into double-sided shells.
@@ -938,6 +939,11 @@ def _build_hole_patch(mesh, rings, *, hollow, flat, boundary, loops):
             try:
                 return repair_rim_band(mesh, rings, expected, hollow=hollow, flat=flat)
             except CutClosureError:
+                if crossing_faces := diagnostics.get("crossing_faces"):
+                    raise CutClosureError(
+                        f"The mesh already has {crossing_faces} faces involved in crossings near this opening. "
+                        "The hole remains open because a local patch could not be joined safely."
+                    ) from original_error
                 raise original_error
         try:
             candidate, repaired_rings = reopen_junction_corners(mesh, rings, junction_ids)

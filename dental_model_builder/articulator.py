@@ -20,13 +20,15 @@ def connector_axes(connector):
     return np.column_stack((np.cross(depth, up), depth, up))
 
 
-def connector_placement(connector, anchors, jaw_centers, jaw_bounds=None):
+def connector_placement(connector, anchors, jaw_centers, jaw_bounds=None, *,
+                        jaw_vertices=None, up=(0., 0., 1.)):
     """Fit across both rear ends using the printable base as the up plane."""
     points = np.asarray(anchors, dtype=float)
     center = points.mean(axis=0)
-    up = np.array([0., 0., 1.])
+    up = np.asarray(up, dtype=float)
+    up = up / np.linalg.norm(up)
     across = points[1] - points[0]
-    across[2] = 0.
+    across -= up * (across @ up)
     width = np.linalg.norm(across)
     if width < 5.:
         raise ValueError("Choose the left and right ends of the rear wall on the same jaw.")
@@ -44,26 +46,57 @@ def connector_placement(connector, anchors, jaw_centers, jaw_bounds=None):
     source_span = abs(halves[0].center_mass[2] - halves[1].center_mass[2])
     if source_span < 1e-5:
         raise ValueError("Could not determine the spacing of the articulator halves.")
-    span = abs(jaw_centers[0, 2] - jaw_centers[1, 2])
+    jaw_heights = jaw_centers @ up
+    span = np.ptp(jaw_heights)
     if span < 1.:
         raise ValueError("The jaw pair is not separated vertically. Check the bite alignment.")
     source_width = np.ptp(np.quantile(connector.vertices @ source_frame[:, 0], [.04, .96]))
     matrix = np.eye(4)
     z_scale = span / source_span
-    if jaw_bounds is not None:
-        base_low, base_high = np.asarray(jaw_bounds, dtype=float)
-        z_scale = (base_high - base_low) / connector.extents[2]
-    matrix[:3, :3] = target_frame @ np.diag([(width + 2.) / source_width, 1., z_scale]) @ source_frame.T
     source_center = (halves[0].center_mass + halves[1].center_mass) * .5
     depth = source_frame[:, 1]
     inner = np.quantile(connector.vertices @ depth, .12)
     source_center += depth * (inner - source_center @ depth)
-    if jaw_bounds is None:
-        center[2] += (jaw_centers[1, 2] - jaw_centers[0, 2]) * .5
+    target_height = jaw_heights.mean()
+    if jaw_vertices is not None:
+        # Rear attachment heights are measured near the two picked ends.
+        # The front teeth and a sloping opposite end are excluded.
+        rear_limits = []
+        rear_plane = center @ outward
+        for vertices in jaw_vertices:
+            vertices = np.asarray(vertices)
+            transverse = np.abs((vertices - center) @ across)
+            rear_depth = vertices @ outward
+            ends = (transverse >= width * .20) & (transverse <= width * .65)
+            if np.count_nonzero(ends) >= 12:
+                # Each jaw can have a different rear setback.
+                rear = np.quantile(rear_depth[ends], .92)
+                where = ends & (rear_depth >= rear - 3.) & (rear_depth <= rear_plane + 5.)
+            else:
+                where = np.zeros(len(vertices), dtype=bool)
+            if np.count_nonzero(where) < 12:
+                where = ends if np.count_nonzero(ends) >= 12 else slice(None)
+            rear_limits.append(np.quantile(vertices[where] @ up, [.025, .975]))
+        low, high = (rear_limits[index] for index in np.argsort(jaw_heights))
+        target_bounds = np.array([low[0], high[1]])
+        # Measure the actual mounting ends, rather than the tip of the hinge.
+        z_ranges = []
+        for half in sorted(halves, key=lambda part: part.center_mass[2]):
+            heights = half.vertices[half.vertices @ depth <= inner + 3., 2]
+            z_ranges.append(heights if len(heights) else half.vertices[:, 2])
+        mounting_bounds = np.array([z_ranges[0].min(), z_ranges[1].max()])
+    elif jaw_bounds is not None:
+        target_bounds = np.asarray(jaw_bounds, dtype=float)
+        mounting_bounds = connector.bounds[:, 2]
     else:
-        center[2] = (base_low + base_high) * .5
-        source_center[2] = connector.bounds[:, 2].mean()
-    matrix[:3, 3] = center - outward * .8 - matrix[:3, :3] @ source_center
+        target_bounds = mounting_bounds = None
+    if target_bounds is not None and np.ptp(target_bounds) >= 1. and np.ptp(mounting_bounds) > 1e-5:
+        z_scale = np.ptp(target_bounds) / np.ptp(mounting_bounds)
+        target_height = target_bounds.mean()
+        source_center[2] = mounting_bounds.mean()
+    center += up * (target_height - center @ up)
+    matrix[:3, :3] = target_frame @ np.diag([(width + 2.) / source_width, 1., z_scale]) @ source_frame.T
+    matrix[:3, 3] = center - outward * 1.35 - matrix[:3, :3] @ source_center
     return matrix
 
 
