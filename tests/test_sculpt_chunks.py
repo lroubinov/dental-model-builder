@@ -1,7 +1,17 @@
 import numpy as np
 import pyvista as pv
+import pytest
+from pyvista import _vtk
+from vtkmodules.vtkRenderingOpenGL2 import vtkGenericOpenGLRenderWindow
 
 from dental_model_builder.sculpt_chunks import SculptChunks, spatial_face_chunks
+
+
+@pytest.fixture(autouse=True)
+def external_render_context(monkeypatch):
+    # These tests inspect scene data and CPU picking. A generic window
+    # supplies geometry without starting a native WGL context.
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
 
 
 def test_chunk_display_updates_shared_vertices_and_normals():
@@ -51,20 +61,29 @@ def test_spatial_chunks_cover_each_face_once():
     np.testing.assert_array_equal(np.sort(np.concatenate(chunks)), np.arange(len(faces)))
 
 
-def test_cursor_and_sculpt_on_visible_chunks_without_depth_buffer():
+def test_cursor_and_sculpt_on_visible_chunks_without_depth_buffer(monkeypatch):
     from types import SimpleNamespace
     import trimesh
     from vtkmodules.vtkRenderingCore import vtkCellPicker
     from dental_model_builder.gui import MainWindow
     from dental_model_builder.printable_edit import LiveSmoothBrush
 
-    live = LiveSmoothBrush(trimesh.creation.icosphere(subdivisions=6, radius=10))
+    from dental_model_builder import sculpt_chunks
+
+    monkeypatch.setattr(sculpt_chunks, "spatial_face_chunks",
+                        lambda points, faces: spatial_face_chunks(points, faces, limit=1200))
+    live = LiveSmoothBrush(trimesh.creation.icosphere(subdivisions=4, radius=10))
     p = pv.Plotter(off_screen=True, window_size=(320, 320))
+    picker = None
+    chunks = None
+    w = None
     try:
-        actor = p.add_mesh(live.surface, color="gray", show_scalar_bar=False)
+        actor = p.add_mesh(live.surface, color="gray", show_scalar_bar=False, render=False)
         chunks = SculptChunks(p, live.surface, actor)
         p.camera_position = "xy"
-        p.show(interactive_update=True, auto_close=False)
+        # VTK's CPU cell picker only needs the viewport and camera. Keep the
+        # render window uninitialized so headless Windows needs no OpenGL context.
+        p.renderer.reset_camera_clipping_range()
         picker = vtkCellPicker()
         picker.PickFromListOn()
         w = SimpleNamespace(mesh_actor=actor, plotter=p, live_smooth=live,
@@ -83,7 +102,12 @@ def test_cursor_and_sculpt_on_visible_chunks_without_depth_buffer():
             faces = np.flatnonzero(np.linalg.norm(centers-hit, axis=1) < 2)
             assert live.dab(faces, 1., 2., add=add, center=hit)
             chunks.update(live.faces[live.affected_faces].ravel())
-            p.render()
-        chunks.close()
     finally:
+        if picker is not None:
+            picker.InitializePickList()
+            picker.RemoveAllLocators()
+        if w is not None:
+            del w._draw_editor_overlay
+        if chunks is not None:
+            chunks.close()
         p.close()

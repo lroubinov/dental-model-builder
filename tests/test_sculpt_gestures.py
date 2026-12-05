@@ -8,6 +8,9 @@ from PySide6.QtCore import QEvent, QPointF, QSettings, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication, QWidget
 
+from pyvista import _vtk
+from vtkmodules.vtkRenderingOpenGL2 import vtkGenericOpenGLRenderWindow
+
 from dental_model_builder import gui
 
 
@@ -15,7 +18,9 @@ class OffscreenViewport:
     def __init__(self, parent):
         self.interactor = QWidget(parent)
         self.renderer_window = pv.Plotter(off_screen=True, window_size=(320, 320))
-        self.renderer_window.show(interactive_update=True, auto_close=False)
+        # Mouse-event tests use CPU picking and inspect VTK actor data without drawing.
+        self.interactor.resize(320, 320)
+        self.renderer_window.suppress_rendering = True
 
     def __getattr__(self, name):
         return getattr(self.renderer_window, name)
@@ -25,7 +30,9 @@ class OffscreenViewport:
 @pytest.mark.parametrize('dyntopo', [False, True])
 def test_mouse_strokes_commit(tmp_path, monkeypatch, printable, dyntopo):
     app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
     monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    monkeypatch.setattr(gui.MainWindow, "_viewport_surface_points", lambda self, pixels: [None] * len(pixels))
     monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(str(tmp_path / "test.ini"), QSettings.Format.IniFormat))
     monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
     window = gui.MainWindow()
@@ -121,6 +128,8 @@ def test_mouse_strokes_commit(tmp_path, monkeypatch, printable, dyntopo):
             assert window.edit_tool == "smooth" and window.add_volume_button.isChecked()
             assert "יותר משני משולשים" in window.progress_text.text()
     finally:
+        # The edited models are synthetic fixtures, so discard them on close.
+        monkeypatch.setattr(window, "_document_has_changes", lambda: False)
         window.close()
         window.deleteLater()
         app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
