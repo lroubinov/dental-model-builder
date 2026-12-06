@@ -15,7 +15,11 @@ jobs:
           python-version: '3.13'
       - name: Install tested Windows graphics stack
         run: python -m pip install ".[test]" "vtk==9.6.2" "pyvista==0.48.4" "PySide6==6.11.2"
-      - run: python -m pytest -q
+      - name: Run model and pipeline tests
+        run: python -m pytest -q --ignore=tests/test_sculpt_chunks.py --ignore=tests/test_sculpt_gestures.py
+      # Qt and VTK interaction tests run in a fresh Python process on Windows.
+      - name: Run sculpt interaction tests
+        run: python -m pytest -q -s tests/test_sculpt_chunks.py tests/test_sculpt_gestures.py
       - name: Verify first-time tooth recognition installation on Windows
         if: startsWith(github.ref, 'refs/tags/v')
         timeout-minutes: 35
