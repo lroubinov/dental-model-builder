@@ -301,3 +301,38 @@ def test_add_tooth_on_closed_scan_opens_it_as_a_model_without_recognition(tmp_pa
     window.create_model.assert_not_called()
     assert loaded and loaded[0][1] == {"prepared": True} and window._tool_after_load is not None
     window.close()
+
+
+def test_document_overlay_color_button_and_batch_multi_delete_wiring(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
+    monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(str(tmp_path / "o.ini"), QSettings.Format.IniFormat))
+    monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    window.show()
+    window.patient_label.setText("Test Patient")
+    window.patient_label.setVisible(True)
+    window.file_label.setText("scan.stl\n1,000 triangles")
+    window._refresh_document_overlay()
+    assert window.document_overlay.isVisible()
+    assert "Test Patient" in window.document_overlay.text() and "scan.stl" in window.document_overlay.text()
+    assert "triangles" not in window.document_overlay.text()
+    window._toggle_document_overlay(False)
+    assert not window.document_overlay.isVisible()
+    assert window.color_model.parent() is not None and window.color_model.isCheckable()
+    window.close()
+
+
+def test_dial_spin_box_stays_in_sync():
+    app = QApplication.instance() or QApplication([])
+    box = gui.DialSpinBox()
+    box.setRange(0, 100)
+    box.setSingleStep(10)
+    box.setValue(40)
+    assert box.dial.value() == 40 and box.value() == 40
+    box.dial.setValue(70)
+    assert box.value() == 70
+    box.setPrefix("Hardness ")
+    assert box.spin.prefix() == "Hardness "

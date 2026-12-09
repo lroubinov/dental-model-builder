@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QColorDialog,
+    QDial,
     QDialog,
     QDialogButtonBox,
     QDockWidget,
@@ -247,6 +248,49 @@ class ScrollSafeDoubleSpinBox(QDoubleSpinBox):
 class ScrollSafeSpinBox(QSpinBox):
     def wheelEvent(self, event):
         event.ignore()
+
+
+class DialSpinBox(QWidget):
+    """A number box with a small rotary dial beside it. The dial also turns with the mouse wheel."""
+
+    def __init__(self):
+        super().__init__()
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(3)
+        self.spin = ScrollSafeSpinBox()
+        self.dial = QDial()
+        self.dial.setFixedSize(34, 34)
+        self.dial.setNotchesVisible(True)
+        self.dial.setWrapping(False)
+        row.addWidget(self.dial)
+        row.addWidget(self.spin)
+        self.spin.valueChanged.connect(self._to_dial)
+        self.dial.valueChanged.connect(self.spin.setValue)
+
+    def _to_dial(self, value):
+        self.dial.blockSignals(True)
+        self.dial.setValue(value)
+        self.dial.blockSignals(False)
+
+    def setRange(self, low, high):
+        self.spin.setRange(low, high)
+        self.dial.setRange(low, high)
+
+    def setSingleStep(self, step):
+        self.spin.setSingleStep(step)
+        self.dial.setSingleStep(step)
+        self.dial.setPageStep(step * 2)
+
+    def setToolTip(self, text):
+        super().setToolTip(text)
+        self.spin.setToolTip(text)
+        self.dial.setToolTip(text)
+
+    def __getattr__(self, name):
+        if name in {"spin", "dial"}:
+            raise AttributeError(name)
+        return getattr(self.spin, name)
 
 
 class FloatingPanelHandle(QLabel):
@@ -901,12 +945,12 @@ class MainWindow(QMainWindow):
         reply.finished.connect(finished)
 
     def _build_ui(self) -> None:
-        open_action = QAction("Open STL…", self)
+        open_action = QAction("Open scan…", self)
         open_action.setShortcut("Ctrl+O")
         open_action.triggered.connect(self.open_stl)
-        open_printable_action = QAction("Open printable STL for editing…", self)
+        open_printable_action = QAction("Open printable for editing…", self)
         open_printable_action.triggered.connect(self.open_printable_stl)
-        export_action = QAction("Export STL…", self)
+        export_action = QAction("Export…", self)
         export_action.setShortcut("Ctrl+E")
         export_action.triggered.connect(self.export_stl)
         file_menu = self.menuBar().addMenu("File")
@@ -919,11 +963,11 @@ class MainWindow(QMainWindow):
         file_menu.addAction("פתח תיקיית אבחון קריסות", self._open_crash_logs)
         file_menu.addAction("בדוק עדכונים…", self._check_for_app_update)
         batch_menu = self.menuBar().addMenu("Batch")
-        self.batch_files_action = batch_menu.addAction("Prepare STL files…", self.open_batch_files)
+        self.batch_files_action = batch_menu.addAction("Prepare files…", self.open_batch_files)
         self.batch_folder_action = batch_menu.addAction("Prepare folder…", self.open_batch_folder)
         self.batch_results_action = batch_menu.addAction("Batch results…", self.show_batch_results)
         self.batch_results_action.setEnabled(False)
-        self.batch_stop_action = batch_menu.addAction("Stop after current STL", self.stop_batch)
+        self.batch_stop_action = batch_menu.addAction("Stop after current file", self.stop_batch)
         self.batch_stop_action.setEnabled(False)
         self.batch_open_action = batch_menu.addAction("Recent Batches…", self._open_saved_batch)
         watch_menu = self.menuBar().addMenu("Folder watch")
@@ -943,6 +987,10 @@ class MainWindow(QMainWindow):
         failure_cases.set_auto_save(self.save_failures_action.isChecked())
         self.save_failures_action.toggled.connect(self._set_save_failures)
         settings_menu.addAction("Open failure cases folder / תיקיית מקרי כשל", self._open_failure_cases_folder)
+        overlay_action = view_menu.addAction("Show patient and file name / הצג שם מטופל וקובץ")
+        overlay_action.setCheckable(True)
+        overlay_action.setChecked(self.settings_store.value("show_document_overlay", True, type=bool))
+        overlay_action.toggled.connect(self._toggle_document_overlay)
         self.gray_theme_action = view_menu.addAction("Gray workspace / ערכת צבעים אפורה")
         background = settings_menu.addAction("Viewport background / צבע רקע לתצוגה")
         background.triggered.connect(self._choose_workspace_background)
@@ -1366,7 +1414,7 @@ class MainWindow(QMainWindow):
         self.smooth_selection_button.setCheckable(True)
         self.smooth_selection_button.clicked.connect(self._start_smooth_tool)
         self.smooth_selection_button.setEnabled(False)
-        self.smooth_strength = ScrollSafeSpinBox()
+        self.smooth_strength = DialSpinBox()
         self.smooth_strength.setRange(10, 100)
         self.smooth_strength.setSingleStep(10)
         self.smooth_strength.setValue(70)
@@ -1477,12 +1525,11 @@ class MainWindow(QMainWindow):
         workspace_header.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         header_row = QHBoxLayout(workspace_header)
         header_row.setContentsMargins(8, 0, 0, 0)
-        self.color_model = QPushButton("Color Model")
+        self.color_model = mesh_tool_button("Color Model", "color")
         self.color_model.setCheckable(True)
         self.color_model.setEnabled(False)
         self.color_model.setToolTip("הדמיית חניכיים ושיניים בגוון A2 לפי זיהוי השיניים")
         self.color_model.toggled.connect(self._toggle_model_color)
-        header_row.addWidget(self.color_model)
         self._color_job = None
         self._color_timer = QTimer(self)
         self._color_timer.setInterval(150)
@@ -1516,6 +1563,11 @@ class MainWindow(QMainWindow):
         workspace_info.addLayout(file_row)
         self.patient_label.hide()
         workspace_header.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._document_info_holder = QWidget(self)  # never shown: the labels only hold the text for the overlay
+        self._document_info_holder.hide()
+        for widget in (self.patient_label, self.file_label, self.unsaved_label):
+            widget.setParent(self._document_info_holder)
+        workspace_header.setFixedHeight(6)
         self._header_bar = QToolBar("header", self)
         self._header_bar.setObjectName("workspace_header_bar")
         self._header_bar.setMovable(False)
@@ -1596,8 +1648,8 @@ class MainWindow(QMainWindow):
         self.draw_direction = QComboBox()
         self.draw_direction.addItems(["Add", "Subtract"])
         sculpt_row.addWidget(self.draw_direction)
-        self.auto_smooth = ScrollSafeSpinBox()
-        self.hardness = ScrollSafeSpinBox()
+        self.auto_smooth = DialSpinBox()
+        self.hardness = DialSpinBox()
         self.ignore_smooth_crossings = QCheckBox(self._t("Keep Smooth despite crossings / שמור החלקה גם בהצטלבות"))
         self.ignore_smooth_crossings.setToolTip(self._t(
             "Keep temporary Smooth strokes without the final crossing check. / שמירת החלקה זמנית ללא בדיקת הצטלבויות בסיום."
@@ -1640,7 +1692,7 @@ class MainWindow(QMainWindow):
         tools(self.find_brackets_button, self.add_tooth_button, self.remove_tooth_button)
         self.print_support_button = mesh_tool_button("Print supports…", "support")
         self.print_support_button.clicked.connect(self._open_print_support)
-        tools(self.print_support_button)
+        tools(self.print_support_button, self.color_model)
         self.reference_models = {}
         self._model_layer_ranks = {None: 0}
         self.reference_export_meshes = {}
@@ -1726,6 +1778,20 @@ class MainWindow(QMainWindow):
         self.mesh_tools_strip.setToolTip(self._t("Mesh tools / כלי עריכה"))
         preview_layout.addLayout(viewport_row, 1)
         self.view_cube = ViewCube(self.plotter, self._home_camera)
+        # Patient and file name sit inside the work window, top left, like the camera controls.
+        self.document_overlay = QLabel(self.plotter.interactor)
+        self.document_overlay.setObjectName("document_overlay")
+        self.document_overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.document_overlay.setStyleSheet(
+            "QLabel#document_overlay { color: #e8edf2; background: rgba(20, 24, 28, 140); border-radius: 4px;"
+            " padding: 4px 8px; font-size: 12px; }")
+        self.document_overlay.move(10, 10)
+        self.document_overlay.hide()
+        self._document_overlay_text = None
+        self._document_overlay_timer = QTimer(self)
+        self._document_overlay_timer.setInterval(300)
+        self._document_overlay_timer.timeout.connect(self._refresh_document_overlay)
+        self._document_overlay_timer.start()
         self.cleanup_status.setWordWrap(True)
         self.cleanup_status.setContentsMargins(10, 4, 10, 4)
         preview_layout.addWidget(self.cleanup_status)
@@ -1780,6 +1846,7 @@ class MainWindow(QMainWindow):
         self.reference_dock.setTitleBarWidget(grip)
         self.reference_dock.setProperty("side_attached", False)
         self.reference_dock.installEventFilter(self)
+        self.reference_dock.topLevelChanged.connect(lambda floating: self._fit_floating_dock(self.reference_dock, floating))
         self.reference_dock.visibilityChanged.connect(
             lambda visible: self.reference_reopen.setChecked(self.reference_dock.isVisible()))
         fresh = not self.settings_store.contains("docks/reference_models_dock/area")
@@ -1806,6 +1873,39 @@ class MainWindow(QMainWindow):
 
     def _t(self, text):
         return localized_label(text, self.ui_language)
+
+    def _refresh_document_overlay(self):
+        show = self.settings_store.value("show_document_overlay", True, type=bool)
+        patient = self.patient_label.text().strip() if not self.patient_label.isHidden() else ""
+        name = self.file_label.text().split("\n")[0].strip()
+        if name == self._t("No scan loaded"):
+            name = ""
+        unsaved = bool(name) and self._document_has_changes()
+        text = "\n".join(part for part in (patient, name, "UNSAVED" if unsaved else "") if part) if show else ""
+        if text == self._document_overlay_text:
+            return
+        self._document_overlay_text = text
+        self.document_overlay.setText(text)
+        self.document_overlay.setVisible(bool(text))
+        if text:
+            self.document_overlay.adjustSize()
+            self.document_overlay.raise_()
+
+    def _toggle_document_overlay(self, enabled):
+        self.settings_store.setValue("show_document_overlay", bool(enabled))
+        self._document_overlay_text = None
+        self._refresh_document_overlay()
+
+    def _fit_floating_dock(self, dock, floating):
+        """A panel pulled out of its edge should keep a size that fits its content, not the full column."""
+        if not floating:
+            return
+
+        def fit():
+            hint = dock.sizeHint()
+            dock.resize(min(max(hint.width(), 300), 460), min(max(hint.height(), 260), 520))
+
+        QTimer.singleShot(0, dock, fit)
 
     def _set_save_failures(self, enabled):
         failure_cases.set_auto_save(enabled)
@@ -7427,13 +7527,32 @@ class MainWindow(QMainWindow):
             selectable = 0 <= row < len(entries) and not table.isRowHidden(row)
             merge.setEnabled(len(selected_rows()) >= 2)
             open_batch.setEnabled(selectable)
-            delete.setEnabled(selectable and entries[row][0].parent.name.startswith("DentalBatch_"))
+            delete.setEnabled(any(entries[r][0].parent.name.startswith("DentalBatch_") for r in selected_rows())
+                              or (selectable and entries[row][0].parent.name.startswith("DentalBatch_")))
 
         def delete_selection():
-            row = table.currentRow()
-            if 0 <= row < len(entries) and self._delete_batch_entry(dialog, entries[row][0], entries[row][2]):
+            rows = [r for r in selected_rows() if entries[r][0].parent.name.startswith("DentalBatch_")]
+            if not rows:
+                row = table.currentRow()
+                rows = [row] if 0 <= row < len(entries) else []
+            if len(rows) > 1:
+                models = sum(len(entries[r][2].items) for r in rows)
+                answer = QMessageBox.question(
+                    dialog, self._t('Delete Batch'),
+                    f"Permanently delete {len(rows)} selected Batches ({models} models) and all files in their "
+                    "staging folders?\n\nThis cannot be undone.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+            removed = []
+            for row in rows:
+                if self._delete_batch_entry(dialog, entries[row][0], entries[row][2], ask=len(rows) == 1):
+                    removed.append(row)
+            for row in sorted(removed, reverse=True):
                 entries.pop(row)
                 table.removeRow(row)
+            if removed:
                 filter_entries(search.text())
 
         def filter_entries(query):
@@ -7454,6 +7573,9 @@ class MainWindow(QMainWindow):
         search.textChanged.connect(filter_entries)
         table.currentItemChanged.connect(update_selection)
         table.itemSelectionChanged.connect(update_selection)
+        from PySide6.QtGui import QKeySequence, QShortcut
+
+        QShortcut(QKeySequence(Qt.Key.Key_Delete), table, activated=lambda: delete.isEnabled() and delete_selection())
         filter_entries("")
         if dialog.exec() and not self.busy and self.batch_thread is None:
             if merged_report is not None:
@@ -7464,7 +7586,7 @@ class MainWindow(QMainWindow):
                 report, _, run = entries[table.currentRow()]
                 self._activate_saved_batch(report, run, show=True)
 
-    def _delete_batch_entry(self, parent, report, run):
+    def _delete_batch_entry(self, parent, report, run, *, ask=True):
         folder = run.folder
 
         def in_use():
@@ -7474,7 +7596,7 @@ class MainWindow(QMainWindow):
         if in_use():
             QMessageBox.information(parent, self._t('Delete Batch'), "Wait for the current Batch operation to finish.")
             return False
-        answer = QMessageBox.question(
+        answer = QMessageBox.StandardButton.Yes if not ask else QMessageBox.question(
             parent, self._t('Delete Batch'),
             f"Permanently delete this Batch and all files in its staging folder?\n\n{folder}\n\n"
             f"{len(run.items)} models · includes prepared STL, diagnostic STL, and engraving drafts.",
@@ -8013,7 +8135,7 @@ class MainWindow(QMainWindow):
         open_pair = QPushButton("פתח זוג לסתות…")
         save_pair = QPushButton(self._t('Link two jaws'))
         open_pair.setToolTip("בחר שתי שורות באמצעות Ctrl ולחיצה, או שורה אחת לחיפוש התאמה אוטומטי.")
-        restore = QPushButton(self._t('Restore STL…'))
+        restore = QPushButton(self._t('Restore file…'))
         delete = QPushButton("מחיקה מהקטלוג…")
         open_storage = QPushButton(self._t('Open storage folder'))
         if reference:
@@ -8169,12 +8291,12 @@ class MainWindow(QMainWindow):
             model = catalog_action_target(self._t("Restore STL"))
             if model is None:
                 return
-            target, _ = QFileDialog.getSaveFileName(dialog, self._t('Restore STL'), model["filename"], "STL (*.stl)")
+            target, _ = QFileDialog.getSaveFileName(dialog, self._t('Restore file'), model["filename"], "STL (*.stl)")
             if target:
                 try:
                     self.catalog.restore(model, target)
                 except Exception as error:
-                    QMessageBox.warning(dialog, self._t('Restore STL'), str(error))
+                    QMessageBox.warning(dialog, self._t('Restore file'), str(error))
                 else:
                     self.statusBar().showMessage(f"Restored {Path(target).name}")
 
