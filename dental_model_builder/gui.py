@@ -22,7 +22,7 @@ import numpy as np
 import pyvista as pv
 import trimesh
 from PySide6.QtCore import QEvent, QItemSelectionModel, QLibraryInfo, QLockFile, QObject, QPoint, QPointF, QRect, QSettings, QSize, QSignalBlocker, QThread, QTimer, QTranslator, Qt, QUrl, Signal, Slot
-from PySide6.QtGui import QAction, QBrush, QCloseEvent, QColor, QDesktopServices, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QAction, QBrush, QCloseEvent, QColor, QDesktopServices, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -88,6 +88,7 @@ from .engraving import (engrave_name, engraving_geometry, freehand_preview, hits
                         infer_engraving_geometry, automatic_engraving_plan, engraving_contact_patch)
 from .folder_watch import WatchQueue, launch_background, remove_background_startup, start_background, startup_registered
 from .tool_icons import mesh_tool_button
+from .text_overlay import DocumentOverlay
 from .view_cube import ViewCube
 from .ui_language import label as localized_label
 
@@ -249,45 +250,6 @@ class ScrollSafeDoubleSpinBox(QDoubleSpinBox):
 class ScrollSafeSpinBox(QSpinBox):
     def wheelEvent(self, event):
         event.ignore()
-
-
-class DocumentOverlay(QWidget):
-    """Patient and file name drawn straight onto the viewport: bold text with a dark outline, no background."""
-
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
-        self._lines = []
-        self._font = QFont("Segoe UI", 12)
-        self._font.setWeight(QFont.Weight.Bold)
-
-    def text(self):
-        return "\n".join(self._lines)
-
-    def setText(self, text):
-        self._lines = [line for line in text.split("\n") if line]
-
-    def adjustSize(self):
-        metrics = QFontMetrics(self._font)
-        width = max((metrics.horizontalAdvance(line) for line in self._lines), default=0) + 12
-        self.resize(width, metrics.height() * len(self._lines) + 8)
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        metrics = QFontMetrics(self._font)
-        for index, line in enumerate(self._lines):
-            path = QPainterPath()
-            path.addText(6, 4 + metrics.ascent() + index * metrics.height(), self._font, line)
-            painter.setPen(QPen(QColor(0, 0, 0, 230), 3.2, Qt.PenStyle.SolidLine,
-                                Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(path)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor("#ffffff") if index else QColor("#9fe3ff"))
-            painter.drawPath(path)
 
 
 class SliderSpinBox(QWidget):
@@ -1561,12 +1523,20 @@ class MainWindow(QMainWindow):
         self.create_button.setObjectName("primary")
         self.create_button.setEnabled(False)
         self.create_button.clicked.connect(self.create_model)
-        self.export_button = QPushButton("Export printable STL")
+        self.export_button = QPushButton("Export printable")
         self.export_button.setObjectName("secondary")
         self.export_button.setEnabled(False)
         self.export_button.clicked.connect(self.export_stl)
         layout.addWidget(self.create_button)
         layout.addWidget(self.export_button)
+        self.export_ready_button = QPushButton("Export all ready / ייצא את כל המוכנים")
+        self.export_ready_button.setObjectName("secondary")
+        self.export_ready_button.setToolTip(
+            "Export every model of the open Batch that is ready (not flagged, no error), using the export naming template. / "
+            "מייצא את כל המודלים המוכנים ב־Batch הפתוח, לפי תבנית השם.")
+        self.export_ready_button.clicked.connect(self._export_ready_models)
+        self.export_ready_button.hide()
+        layout.addWidget(self.export_ready_button)
         self.approve_cut_button = QPushButton("Approve automatic cut / אשר חיתוך אוטומטי")
         self.approve_cut_button.clicked.connect(self._approve_automatic_cut)
         self.approve_cut_button.hide()
@@ -1874,9 +1844,7 @@ class MainWindow(QMainWindow):
         preview_layout.addLayout(viewport_row, 1)
         self.view_cube = ViewCube(self.plotter, self._home_camera)
         # Patient and file name sit inside the work window, top left, like the camera controls.
-        self.document_overlay = DocumentOverlay(self.plotter.interactor)
-        self.document_overlay.move(10, 10)
-        self.document_overlay.hide()
+        self.document_overlay = DocumentOverlay(self.plotter)
         self._document_overlay_text = None
         self._document_overlay_timer = QTimer(self)
         self._document_overlay_timer.setInterval(300)
@@ -2158,10 +2126,6 @@ class MainWindow(QMainWindow):
             return
         self._document_overlay_text = text
         self.document_overlay.setText(text)
-        self.document_overlay.setVisible(bool(text))
-        if text:
-            self.document_overlay.adjustSize()
-            self.document_overlay.raise_()
 
     def _toggle_document_overlay(self, enabled):
         self.settings_store.setValue("show_document_overlay", bool(enabled))
@@ -4534,6 +4498,7 @@ class MainWindow(QMainWindow):
         self.dynamic_pool.shutdown(wait=True, cancel_futures=True)
         self.archive_executor.shutdown(wait=False)
         self.view_cube.detach()
+        self.document_overlay.detach()
         self.plotter.close()
         super().closeEvent(event)
 
@@ -8998,9 +8963,31 @@ class MainWindow(QMainWindow):
                 return
         self.statusBar().showMessage("אין כרגע חריגים נוספים לטיפול. כבה את מסנן החריגים לדפדוף בכולם.")
 
+    def _export_ready_models(self):
+        run = self.active_batch_review[0] if self.active_batch_review else self.batch_result
+        if run is None or self.busy:
+            return
+        try:
+            count, errors = run.export_ready(self._batch_export_stem)
+        except OSError as exc:
+            QMessageBox.critical(self, self._t('Batch export'), str(exc))
+            return
+        folder = run.export_directory or run.folder.parent
+        if errors:
+            QMessageBox.warning(self, self._t('Batch export'), f"Exported {count}.\n" + "\n".join(errors))
+        elif count:
+            self.statusBar().showMessage(f"Exported {count} models to {folder}", 8000)
+            QMessageBox.information(self, self._t('Batch export'), f"Exported {count} models to\n{folder}")
+        else:
+            QMessageBox.information(self, self._t('Batch export'), self._t("No ready models are waiting to be exported."))
+        self._update_batch_navigation()
+
     def _update_batch_navigation(self) -> None:
         items, position = self._batch_model_position()
         self.batch_navigation.setVisible(bool(items))
+        self.export_ready_button.setVisible(bool(items))
+        self.export_ready_button.setEnabled(not self.busy and any(
+            not (i.review or i.error or i.exported) and i.artifact for i in items))
         if position < 0:
             self.batch_position.setText(f"0 / {len(items)}")
             self.batch_position.setStyleSheet("")
