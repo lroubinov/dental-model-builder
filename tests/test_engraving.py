@@ -436,3 +436,29 @@ def test_engraving_past_the_former_depth_cap(monkeypatch, gum_gap):
     with pytest.raises(ValueError, match="exceeds the dimensions"):
         preview_engraving(model, "Rona", depth=1e200, **opts)
     assert app is not None
+
+
+def test_hollow_engraving_reports_wall_and_accepts_thick_wall(monkeypatch):
+    from PySide6.QtGui import QGuiApplication
+    from dental_model_builder.engraving import freehand_cutter
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QGuiApplication.instance() or QGuiApplication([])
+
+    def shell(wall):
+        outer = trimesh.creation.box([30, 30, 30])
+        inner = trimesh.creation.box([30 - 2 * wall] * 3)
+        inner.invert()
+        model = trimesh.util.concatenate([outer, inner]).subdivide().subdivide().subdivide()
+        model.metadata["model_type"] = "Hollow"
+        return model
+
+    placement = ([15, 0, 0], [1, 0, 0], [0, 0, 1])
+    assert freehand_cutter(shell(3.0), "A", "Arial", 3., 0.3, placement, hollow=True) is not None
+    try:
+        freehand_cutter(shell(0.4), "A", "Arial", 3., 0.3, placement, hollow=True)
+    except ValueError as error:
+        assert "wall under the text is" in str(error)
+    else:
+        raise AssertionError("a 0.4 mm wall must be refused")
+    assert app is not None

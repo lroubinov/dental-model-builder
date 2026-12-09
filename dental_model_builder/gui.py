@@ -7201,7 +7201,7 @@ class MainWindow(QMainWindow):
             prepared = run.prepared_items
             values = (
                 time.strftime("%d/%m/%Y  %H:%M", time.localtime(updated)),
-                Path(run.items[0].source if run.items else run.pending_sources[0]).name,
+                (f"{run.name} · " if run.name else "") + Path(run.items[0].source if run.items else run.pending_sources[0]).name,
                 len(run.items) + len(run.pending_sources),
                 sum(1 for item in prepared if not item.review and not item.exported),
                 sum(1 for item in prepared if item.review),
@@ -7217,7 +7217,7 @@ class MainWindow(QMainWindow):
         delete = QPushButton(self._t('Delete Batch…'))
         buttons.addWidget(delete)
         merge = QPushButton("Merge selected Batches… / איחוד ריצות")
-        merge.setToolTip("בחר שתי ריצות או יותר (Ctrl או Shift) כדי לאחד אותן לריצה אחת. הריצות המקוריות לא משתנות.")
+        merge.setToolTip("בחר שתי ריצות או יותר (Ctrl או Shift) כדי לאחד אותן לריצה אחת עם כינוי. הריצות הישנות נכנסות לריצה המאוחדת ולא נשארות בנפרד.")
         buttons.addWidget(merge)
         merged_report = None
         from_file = QPushButton(self._t('Open from file…'))
@@ -7255,20 +7255,22 @@ class MainWindow(QMainWindow):
             if len(rows) < 2:
                 return
             models = sum(len(entries[row][2].items) for row in rows)
-            answer = QMessageBox.question(
+            nickname, accepted = QInputDialog.getText(
                 dialog, self._t('Merge Batches'),
-                f"Merge {len(rows)} Batches ({models} models) into one new Batch?\n\n"
-                "Each model keeps its status, notes and links to its files. The original Batches are not changed. "
-                "Files are linked on the same drive, or copied.",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes,
+                f"Merge {len(rows)} Batches ({models} models) into one Batch.\n"
+                "Each model keeps its status, notes and links to its files, and the separate Batches are removed "
+                "after the merge.\n\nNickname for the merged Batch (optional):",
             )
-            if answer != QMessageBox.StandardButton.Yes:
+            if not accepted:
                 return
             try:
-                merged = merge_batches([entries[row][2] for row in rows], reports_folder())
+                merged = merge_batches([entries[row][2] for row in rows], reports_folder(), name=nickname)
             except (OSError, ValueError, TypeError, RuntimeError) as error:
                 QMessageBox.warning(dialog, self._t('Merge Batches'), str(error))
                 return
+            if merged.kept_runs:
+                QMessageBox.information(dialog, self._t('Merge Batches'), "Some Batches were kept because they could not be removed safely:\n"
+                                        + "\n".join(f"{name}: {why}" for name, why in merged.kept_runs))
             merged_report = merged.folder / "batch_report.json"
             dialog.accept()
 

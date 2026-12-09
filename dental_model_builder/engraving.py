@@ -530,12 +530,27 @@ def freehand_cutter(mesh, text, font, height, depth, placement, *, locator=None,
         from vtkmodules.vtkCommonCore import reference
         t, sub, cell = reference(0.), reference(0), reference(0)
         hit, param = [0.] * 3, [0.] * 3
+        # The flat common floor can run deeper than the wall on curved or stepped surfaces. Where the
+        # cavity is closer than the floor, make the groove shallower there (keeping the requested depth and a
+        # 0.4 mm skin) and only refuse when the wall cannot hold the requested depth at all.
         for i in np.unique(faces):
-            if locator.IntersectWithLine(points[i] - 0.01 * normal, vertices[n+i] - 0.20 * normal,
-                                         1e-7, t, hit, param, sub, cell):
+            start = points[i] - 0.01 * normal
+            if not locator.IntersectWithLine(start, vertices[n+i] - 0.20 * normal, 1e-7, t, hit, param, sub, cell):
+                continue
+            wall = float(np.linalg.norm(np.asarray(hit) - points[i]))
+            if wall < 0.05:  # the surface skin itself, not the cavity
+                if not locator.IntersectWithLine(points[i] - 0.06 * normal, vertices[n+i] - 0.20 * normal,
+                                                 1e-7, t, hit, param, sub, cell):
+                    continue
+                wall = float(np.linalg.norm(np.asarray(hit) - points[i]))
+            needed = depth / max(cosine[i], 0.45) + 0.2
+            if complete or wall - 0.4 < needed:
                 if complete:
                     return None
-                raise ValueError("The engraving floor would enter the Hollow cavity. Move the text or reduce depth.")
+                raise ValueError(
+                    "The engraving floor would enter the Hollow cavity: the wall under the text is "
+                    f"{wall:.2f} mm but {needed + 0.4:.2f} mm is needed. Move the text or reduce depth.")
+            vertices[n+i] = points[i] - (wall - 0.4) * normal
     edges = trimesh.geometry.faces_to_edges(faces)
     boundary = edges[trimesh.grouping.group_rows(np.sort(edges, axis=1), require_count=1)]
     a, b = boundary.T

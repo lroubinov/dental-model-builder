@@ -84,7 +84,9 @@ class BatchRun:
     export_directory: Path | None = None
     started_at: float | None = None
     planned_sources: list[str] = field(default_factory=list)
+    name: str | None = None  # optional nickname, set when Batches are merged
     lock: RLock = field(default_factory=RLock, init=False, repr=False)
+    kept_runs: list = field(default_factory=list, init=False, repr=False)
 
     @classmethod
     def from_report(cls, report):
@@ -109,7 +111,8 @@ class BatchRun:
         return cls(folder, items, settings=summary.get("settings"),
                    elapsed_seconds=summary.get("elapsed_seconds"),
                    export_directory=Path(export_directory) if export_directory else None,
-                   started_at=summary.get("started_at"), planned_sources=summary.get("planned_sources") or [])
+                   started_at=summary.get("started_at"), planned_sources=summary.get("planned_sources") or [],
+                   name=summary.get("name") or None)
 
     @property
     def pending_sources(self):
@@ -166,16 +169,16 @@ class BatchRun:
     def overview_text(self):
         overview = self.overview()
         return "\n".join([
-            " · ".join(f"{name}: {count}" for name, count in overview["counts"].items()),
-            "Exception reasons: " + (", ".join(f"{name} ({count})" for name, count in overview["exception_issues"].items()) or "—"),
+            " ֲ· ".join(f"{name}: {count}" for name, count in overview["counts"].items()),
+            "Exception reasons: " + (", ".join(f"{name} ({count})" for name, count in overview["exception_issues"].items()) or "ג€”"),
             "Recorded processing time (includes parallel work):",
-            " · ".join(f"{name}: {seconds:.1f} s" for name, seconds in overview["stage_seconds"].items()),
+            " ֲ· ".join(f"{name}: {seconds:.1f} s" for name, seconds in overview["stage_seconds"].items()),
         ])
 
     def report_text(self):
         with self.lock:
             text = [
-                f"Batch: {self.folder.name}", self.overview_text(),
+                f"Batch: {self.name + ' ג€” ' if self.name else ''}{self.folder.name}", self.overview_text(),
                 f"Export folder: {self.export_directory or self.folder.parent}",
             ]
             if self.elapsed_seconds is not None:
@@ -185,7 +188,7 @@ class BatchRun:
                     "Failed" if item.error else "Review" if item.review else "Auto-approved" if item.auto_approved
                     else "Approved" if item.approved else "Ready"
                 )
-                text.extend(["", f"{Path(item.source).name} — {status}", item.error or "\n".join(item.notes)])
+                text.extend(["", f"{Path(item.source).name} ג€” {status}", item.error or "\n".join(item.notes)])
                 if item.completed_recognition_triangles:
                     text.append(f"Tooth recognition triangles: {format_recognition_triangles(item.completed_recognition_triangles)}")
                 if item.elapsed_seconds is not None:
@@ -262,12 +265,14 @@ def _link_or_copy(source, target):
         copy2(source, target)
 
 
-def merge_batches(runs, destination_root=None):
+def merge_batches(runs, destination_root=None, *, name=None, absorb=True):
     """Combine saved Batch runs into one new run without changing the originals.
 
     Every model keeps its status, notes, timings and error. Its prepared STL, failure preview and
     engraving base are linked or copied into the new folder under a sub-folder named after the original
     run, and `origin_report` points at the original report so it stays reachable.
+    With `absorb` the original runs are deleted once the merged run is safely saved, so only one run remains;
+    a run that cannot be deleted safely is kept and listed in `merged.kept_runs`.
     """
     runs = list(runs)
     if len(runs) < 2:
@@ -285,8 +290,8 @@ def merge_batches(runs, destination_root=None):
                 source_items = list(run.items)
             for item in source_items:
                 moved = {}
-                for name in ("artifact", "failure_preview", "engraving_base"):
-                    relative = getattr(item, name)
+                for field_name in ("artifact", "failure_preview", "engraving_base"):
+                    relative = getattr(item, field_name)
                     if not relative:
                         continue
                     source = (run.folder / relative).resolve()
@@ -294,9 +299,9 @@ def merge_batches(runs, destination_root=None):
                         raise ValueError("A report points to a file outside its staging folder.")
                     if source.is_file():
                         _link_or_copy(source, folder / prefix / relative)
-                        moved[name] = (prefix / relative).as_posix()
+                        moved[field_name] = (prefix / relative).as_posix()
                     else:
-                        moved[name] = None  # the file is gone: keep the status, drop the dead link
+                        moved[field_name] = None  # the file is gone: keep the status, drop the dead link
                 items.append(replace(
                     item, **moved, steps=list(item.steps), notes=list(item.notes), diagnostics=list(item.diagnostics),
                     origin_report=item.origin_report or str(run.folder / "batch_report.json"),
@@ -308,7 +313,7 @@ def merge_batches(runs, destination_root=None):
         merged = BatchRun(
             folder, items, settings=settings[0] if settings and all(entry == settings[0] for entry in settings) else None,
             export_directory=next(iter(directories)) if len(directories) == 1 else None,
-            started_at=min(starts) if starts else time(), planned_sources=planned,
+            started_at=min(starts) if starts else time(), planned_sources=planned, name=(name or "").strip() or None,
             elapsed_seconds=(round(sum(run.elapsed_seconds or 0 for run in runs), 3)
                              if all(run.elapsed_seconds is not None for run in runs) else None),
         )
@@ -317,6 +322,13 @@ def merge_batches(runs, destination_root=None):
     except BaseException:
         rmtree(folder, ignore_errors=True)
         raise
+    merged.kept_runs = []
+    if absorb:
+        for run in runs:
+            try:
+                delete_saved_batch(run.folder / "batch_report.json")
+            except (OSError, ValueError) as error:
+                merged.kept_runs.append((run.folder.name, str(error)))
     return merged
 
 
@@ -605,7 +617,7 @@ def save_batch_summary(result):
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps({
             "elapsed_seconds": result.elapsed_seconds, "settings": result.settings,
-            "started_at": result.started_at,
+            "started_at": result.started_at, "name": result.name,
             "planned_sources": result.planned_sources,
             "export_directory": str(result.export_directory) if result.export_directory else None,
         }, indent=2), encoding="utf-8")
@@ -651,7 +663,7 @@ def _build_batch(sources, settings, result, progress, cancelled, gpu_worker, exe
 
         def update(message, percent):
             timer.mark(message)
-            progress(f"{index + 1}/{len(sources)} · {path.name} · {message}",
+            progress(f"{index + 1}/{len(sources)} ֲ· {path.name} ֲ· {message}",
                      (100 * index + percent) // len(sources))
         item = BatchItem(str(path), model_type=settings.model_type, watch_root=str(watch_root) if watch_root else None,
                          arrival_date=dates[path])

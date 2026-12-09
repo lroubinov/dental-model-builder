@@ -1,4 +1,4 @@
-﻿import json
+import json
 from dental_model_builder import batch
 
 
@@ -16,7 +16,7 @@ def _run(root, name, items):
 def test_merge_batches_keeps_status_and_files(tmp_path):
     first = _run(tmp_path, "DentalBatch_aaaaaaaaaaaaaaaa", ["a.stl"])
     second = _run(tmp_path, "DentalBatch_bbbbbbbbbbbbbbbb", ["b.stl"])
-    merged = batch.merge_batches([first, second], tmp_path)
+    merged = batch.merge_batches([first, second], tmp_path, name="Cases A+B", absorb=False)
     assert len(merged.items) == 4
     assert [i.error for i in merged.items if i.error] == ["cut failed", "cut failed"]
     assert merged.elapsed_seconds == 10.0
@@ -27,6 +27,7 @@ def test_merge_batches_keeps_status_and_files(tmp_path):
     reloaded = batch.BatchRun.from_report(merged.folder / "batch_report.json")
     assert [i.source for i in reloaded.items] == [i.source for i in merged.items]
     assert (first.folder / "a.stl").exists() and len(first.items) == 2
+    assert reloaded.name == "Cases A+B" and "Cases A+B" in merged.report_text()
 
 
 def test_merge_batches_needs_two_distinct_runs(tmp_path):
@@ -37,3 +38,14 @@ def test_merge_batches_needs_two_distinct_runs(tmp_path):
         except ValueError:
             continue
         raise AssertionError("expected ValueError")
+
+
+
+def test_merge_batches_absorbs_the_old_runs(tmp_path):
+    first = _run(tmp_path, "DentalBatch_dddddddddddddddd", ["a.stl"])
+    second = _run(tmp_path, "DentalBatch_eeeeeeeeeeeeeeee", ["b.stl"])
+    merged = batch.merge_batches([first, second], tmp_path, name="  ")
+    assert merged.name is None and not merged.kept_runs
+    assert not first.folder.exists() and not second.folder.exists()
+    assert (merged.folder / merged.items[0].artifact).read_bytes() == b"solid x"
+
