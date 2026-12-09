@@ -972,16 +972,20 @@ class MainWindow(QMainWindow):
         self.batch_navigation = QWidget()
         batch_row = QHBoxLayout(self.batch_navigation)
         batch_row.setContentsMargins(0, 0, 0, 0)
-        self.batch_previous_button = QPushButton("‹ Previous")
+        self.batch_previous_button = QPushButton("◀")
+        self.batch_previous_button.setToolTip("הקודם")
+        self.batch_previous_button.setMaximumWidth(48)
         self.batch_previous_button.clicked.connect(lambda: self._step_batch_model(-1))
-        self.batch_next_button = QPushButton("Next ›")
+        self.batch_next_button = QPushButton("▶")
+        self.batch_next_button.setToolTip("הבא")
+        self.batch_next_button.setMaximumWidth(48)
         self.batch_next_button.clicked.connect(lambda: self._step_batch_model(1))
         self.batch_position = QLabel()
         self.batch_position.setAlignment(Qt.AlignmentFlag.AlignCenter)
         batch_row.addWidget(self.batch_previous_button)
         batch_row.addWidget(self.batch_position, 1)
         batch_row.addWidget(self.batch_next_button)
-        self.batch_exceptions = QPushButton("חריגים בלבד")
+        self.batch_exceptions = QPushButton("חריגים")
         self.batch_exceptions.setCheckable(True)
         self.batch_exceptions.setToolTip("כשהכפתור כבוי אפשר לעבור על כל המודלים")
         self.batch_exceptions.clicked.connect(self._toggle_batch_exceptions)
@@ -1010,11 +1014,15 @@ class MainWindow(QMainWindow):
         panel_scroll.setWidget(sections)
         layout.addWidget(panel_scroll, 1)
         self.model_type = QComboBox()
-        for name in ("Full Base", "Horseshoe", "Hollow"):
+        model_type_help = {
+            "Full Base": "Full Base – בסיס מלא וסגור, בלי חלל.",
+            "Horseshoe": "Horseshoe – בסיס בצורת פרסה, בצורת קשת השיניים עם מרכז פתוח. החיתוך בו הוא חיתוך במישור.",
+            "Hollow": "Hollow – קליפה בעובי דופן שאפשר לקבוע, עם חלל פנימי שפתוח מלמטה. עובי הדופן נקבע בשדה Wall thickness.",
+        }
+        for position, name in enumerate(("Full Base", "Horseshoe", "Hollow")):
             self.model_type.addItem(name, name)
-        self.model_type.setToolTip(
-            "Full Base – בסיס מלא וסגור. Horseshoe – מרכז פתוח. Hollow – בסיס מלא עם חלל פנימי."
-        )
+            self.model_type.setItemData(position, model_type_help[name], Qt.ItemDataRole.ToolTipRole)
+        self.model_type.setToolTip("\n".join(model_type_help.values()))
         self.engrave_patient_name = QCheckBox("Engrave when building / חריטה בעת היצירה")
         self.engrave_patient_name.setToolTip("משלב את חריטת השם ביצירת המודל, גם ב־Batch.")
         self.engraving_name = QLineEdit()
@@ -1720,7 +1728,7 @@ class MainWindow(QMainWindow):
         self.mesh_tools_strip.setVisible(tools_action.isChecked())
         tools_action.toggled.connect(self.mesh_tools_strip.setVisible)
         tools_action.toggled.connect(self._schedule_side_panels)
-        self.reference_dock = QDockWidget(self._t('Additional models'), self)
+        self.reference_dock = QDockWidget(self._t('Model Browser'), self)
         self.reference_dock.setObjectName("reference_models_dock")
         self.reference_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
         self.reference_dock.setWidget(self.reference_panel)
@@ -1806,7 +1814,7 @@ class MainWindow(QMainWindow):
                                (self.file_label, "No scan loaded")):
             if widget.text() in (source, localized_label(source, "he")):
                 widget.setText(self._t(source))
-        self.reference_dock.setWindowTitle(self._t("Additional models"))
+        self.reference_dock.setWindowTitle(self._t("Model Browser"))
         self.reference_dock.titleBarWidget().setText("⠿  " + self.reference_dock.windowTitle())
         self.reference_dock.titleBarWidget().collapse.setToolTip(self._t("Collapse to toolbar"))
         self._set_busy(self.busy)
@@ -3535,7 +3543,7 @@ class MainWindow(QMainWindow):
         labels = list(choices)
         current = next((index for index, label in enumerate(labels)
                         if choices[label] == self.active_reference), 0)
-        label, accepted = QInputDialog.getItem(self, self._t('Additional models'), "בחר מודל", labels, current, False)
+        label, accepted = QInputDialog.getItem(self, self._t('Model Browser'), "בחר מודל", labels, current, False)
         if accepted:
             self.active_reference = choices[label]
         return accepted
@@ -8070,7 +8078,7 @@ class MainWindow(QMainWindow):
             dialog.setWindowTitle(self._t('Batch models'))
             layout = QVBoxLayout(dialog)
             layout.addWidget(QLabel("Double-click a model to open it. Stage times are in seconds."))
-            only_exceptions = QCheckBox(self._t('Exceptions only'), dialog)
+            only_exceptions = QCheckBox(self._t('Exceptions'), dialog)
             only_exceptions.setChecked(self.batch_exceptions.isChecked())
             layout.addWidget(only_exceptions)
             table = QTableWidget(len(browsable), 10)
