@@ -1758,6 +1758,11 @@ class MainWindow(QMainWindow):
         option_row.addWidget(self.shrink_amount)
         self.shift_hint.setWordWrap(True)
         option_row.addWidget(self.shift_hint, 1)
+        self.trace_done_button = QPushButton("סיום וצעד הבא: Retainer spacer")
+        self.trace_done_button.setToolTip("מסיים את סימון החוט וממשיך להוספת הנפח. אפשר גם ללחוץ Enter או קליק ימני.")
+        self.trace_done_button.clicked.connect(self._finish_trace)
+        self.trace_done_button.hide()
+        option_row.addWidget(self.trace_done_button)
         option_row.addStretch()
         # Delete, Delete & fill and Fill appear in their own panel only while an area is marked.
         tools(self.remove_islands_button)
@@ -2088,6 +2093,8 @@ class MainWindow(QMainWindow):
             self._tool_shortcuts[name] = shortcut
             tip = button.toolTip() or button.text()
             button.setToolTip(f"{tip}  [{QKeySequence(key).toString()}]")
+        for finish_key in ("Return", "Enter"):
+            QShortcut(QKeySequence(finish_key), self, activated=self._finish_trace)
 
     def _tool_items(self):
         """Buttons and divider lines, in layout order, with their layout indexes."""
@@ -4943,6 +4950,7 @@ class MainWindow(QMainWindow):
         self._trace_armed = False
         self._trace_last = None
         self.trace_button.setChecked(False)
+        self.trace_done_button.hide()
         previous_tool = self.edit_tool
         if previous_tool == "brush" and tool != "brush":
             self._clear_pending_selection()
@@ -5349,14 +5357,19 @@ class MainWindow(QMainWindow):
                 self.last_brush_stroke_point = None
                 return True
 
-            if self._trace_armed and not shift_down and event.button() == Qt.MouseButton.LeftButton:
+            if (self._trace_armed and not shift_down
+                    and event_type in {QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease}
+                    and event.button() in {Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton}):
                 if event_type == QEvent.Type.MouseButtonPress:
                     self._trace_press = event.position()
-                elif event_type == QEvent.Type.MouseButtonRelease and self._trace_press is not None:
+                elif self._trace_press is not None:
                     moved = (event.position() - self._trace_press).manhattanLength()
                     self._trace_press = None
                     if moved < 5:
-                        self._trace_click(event)
+                        if event.button() == Qt.MouseButton.LeftButton:
+                            self._trace_click(event)
+                        else:
+                            self._finish_trace()
                 return super().eventFilter(watched, event)
             brush_button = None
             if shift_down:
@@ -5450,7 +5463,26 @@ class MainWindow(QMainWindow):
         self._trace_armed = True
         self._trace_last = None
         self.trace_button.setChecked(True)
+        self.shift_hint.setText("1. לחץ על תחילת החוט  ·  2. לחץ נקודות נוספות לאורכו, והרצועה האדומה תתארך  ·  "
+                                "3. קליק ימני או Enter לסיום, ואז בחר עובי")
+        self.shift_hint.show()
+        self.trace_done_button.show()
         self.cleanup_status.setText("מעקב קיבוע: לחץ על נקודה בתחילת החוט, ואז על נקודות נוספות לאורכו.")
+
+    def _finish_trace(self):
+        """End the wire tracing and go straight to the Retainer spacer thickness step."""
+        if not self._trace_armed:
+            return
+        self._trace_armed = False
+        self._trace_last = None
+        self.trace_button.setChecked(False)
+        self.trace_done_button.hide()
+        marked = self.pending_face_mask is not None and bool(np.any(self.pending_face_mask))
+        if not marked:
+            self.cleanup_status.setText("לא סומן חוט. לחץ Trace retainer ונסה שוב.")
+            return
+        self.cleanup_status.setText("החוט מסומן באדום. בחר עובי להוספת נפח, או בטל כדי לתקן את הסימון עם Brush.")
+        self._add_retainer_spacer()
 
     def _trace_click(self, event):
         from .printable_edit import trace_retainer_path
@@ -6430,6 +6462,8 @@ class MainWindow(QMainWindow):
             action = "הסימון נוגע בתחתית. Delete only ימחק אותו וישאיר פתח לעריכה."
         else:
             action = "בחר Delete only או Delete & fill."
+        if tool_name == "Trace":
+            action = "לחץ עוד נקודה לאורך החוט, או קליק ימני / Enter לסיום ובחירת עובי."
         self.cleanup_status.setText(f"{tool_name}: מסומנים באדום {count:,} משולשים. {action}")
 
     def _unmark_faces(self, face_ids: np.ndarray) -> None:
