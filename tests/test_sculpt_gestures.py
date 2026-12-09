@@ -325,14 +325,73 @@ def test_document_overlay_color_button_and_batch_multi_delete_wiring(tmp_path, m
     window.close()
 
 
-def test_dial_spin_box_stays_in_sync():
+def test_slider_spin_box_behaves_like_a_spin_box():
     app = QApplication.instance() or QApplication([])
-    box = gui.DialSpinBox()
+    box = gui.SliderSpinBox()
     box.setRange(0, 100)
     box.setSingleStep(10)
     box.setValue(40)
-    assert box.dial.value() == 40 and box.value() == 40
-    box.dial.setValue(70)
-    assert box.value() == 70
+    assert box.slider.value() == 40 and box.value() == 40
+    seen = []
+    box.valueChanged.connect(seen.append)
+    box.slider.setValue(70)
+    assert box.value() == 70 and seen == [70]
     box.setPrefix("Hardness ")
-    assert box.spin.prefix() == "Hardness "
+    box.setSuffix(" %")
+    assert box.name_label.text() == "Hardness" and box.value_label.text() == "70%"
+
+
+def test_drop_opens_a_mesh_file_and_help_about_exist(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from PySide6.QtCore import QMimeData, QUrl
+    from PySide6.QtWidgets import QMenu
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
+    monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(str(tmp_path / "d.ini"), QSettings.Format.IniFormat))
+    monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    assert window.acceptDrops()
+    scan = tmp_path / "scan.stl"
+    scan.write_bytes(b"solid x")
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(scan))])
+    event = Mock()
+    event.mimeData.return_value = mime
+    window.dragEnterEvent(event)
+    event.acceptProposedAction.assert_called_once()
+    other = QMimeData()
+    other.setUrls([QUrl.fromLocalFile(str(tmp_path / "notes.txt"))])
+    event2 = Mock()
+    event2.mimeData.return_value = other
+    window.dragEnterEvent(event2)
+    event2.ignore.assert_called_once()
+    titles = [action.text() for menu in window.menuBar().findChildren(QMenu) for action in menu.actions()]
+    assert "Help…" in titles and "About…" in titles
+    window.close()
+
+
+def test_tool_icons_can_be_reordered_and_the_order_is_remembered(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
+    monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    ini = str(tmp_path / "order.ini")
+    monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(ini, QSettings.Format.IniFormat))
+    monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    keys = [b.property("tool_key") for _, b in window._tool_buttons()]
+    assert len(keys) > 5
+    window._apply_tool_order([keys[-1], *keys[:-1]])
+    assert [b.property("tool_key") for _, b in window._tool_buttons()][0] == keys[-1]
+    window._save_tool_order()
+    window.close()
+    again = gui.MainWindow()
+    again.watch_timer.stop()
+    assert [b.property("tool_key") for _, b in again._tool_buttons()][0] == keys[-1]
+    again._reset_panel_layout()
+    assert [b.property("tool_key") for _, b in again._tool_buttons()] == keys
+    again.close()

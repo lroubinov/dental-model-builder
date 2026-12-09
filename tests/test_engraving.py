@@ -501,10 +501,17 @@ def test_raised_letters_stand_above_the_surface(monkeypatch):
     assert result.is_volume and result.body_count == 1 and result.volume > model.volume
     assert result.metadata["engraved_raised"] is True
     assert 0.3 < result.bounds[1][0] - model.bounds[1][0] <= 0.5
-    try:
-        engrave_name(model, "A", text_height=6., depth=0.4, raised=True)
-    except ValueError as error:
-        assert "picked position" in str(error)
-    else:
-        raise AssertionError("raised letters need a picked position")
+    assert app is not None
+
+
+def test_raised_letters_without_a_picked_spot_use_the_automatic_wall_position(monkeypatch):
+    from PySide6.QtGui import QGuiApplication
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QGuiApplication.instance() or QGuiApplication([])
+    model = trimesh.creation.box([60, 40, 30]).subdivide().subdivide().subdivide()
+    model.metadata["engraving_cut_height"] = 5.0
+    result = engrave_name(model, "AB", text_height=4., depth=0.4, cut_height=5.0, raised=True, wall_side="left")
+    assert result.is_volume and result.volume > model.volume
+    assert result.metadata["engraved_raised"] is True
     assert app is not None

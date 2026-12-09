@@ -28,9 +28,10 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QColorDialog,
-    QDial,
     QDialog,
     QDialogButtonBox,
+    QTextBrowser,
+    QGraphicsDropShadowEffect,
     QDockWidget,
     QDoubleSpinBox,
     QFileDialog,
@@ -250,47 +251,63 @@ class ScrollSafeSpinBox(QSpinBox):
         event.ignore()
 
 
-class DialSpinBox(QWidget):
-    """A number box with a small rotary dial beside it. The dial also turns with the mouse wheel."""
+class SliderSpinBox(QWidget):
+    """A Lightroom-style row: name, horizontal slider, value. It offers the QSpinBox calls the panel uses."""
+
+    valueChanged = Signal(int)
 
     def __init__(self):
         super().__init__()
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(3)
-        self.spin = ScrollSafeSpinBox()
-        self.dial = QDial()
-        self.dial.setFixedSize(34, 34)
-        self.dial.setNotchesVisible(True)
-        self.dial.setWrapping(False)
-        row.addWidget(self.dial)
-        row.addWidget(self.spin)
-        self.spin.valueChanged.connect(self._to_dial)
-        self.dial.valueChanged.connect(self.spin.setValue)
+        row.setSpacing(6)
+        self._prefix = self._suffix = ""
+        self.name_label = QLabel()
+        self.name_label.setMinimumWidth(70)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setMinimumWidth(110)
+        self.slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.value_label = QLabel()
+        self.value_label.setMinimumWidth(38)
+        self.value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(self.name_label)
+        row.addWidget(self.slider, 1)
+        row.addWidget(self.value_label)
+        self.slider.valueChanged.connect(self._changed)
 
-    def _to_dial(self, value):
-        self.dial.blockSignals(True)
-        self.dial.setValue(value)
-        self.dial.blockSignals(False)
+    def _changed(self, value):
+        self.value_label.setText(f"{value}{self._suffix.strip()}")
+        self.valueChanged.emit(value)
+
+    def value(self):
+        return self.slider.value()
+
+    def setValue(self, value):
+        self.slider.setValue(int(value))
+        self.value_label.setText(f"{self.slider.value()}{self._suffix.strip()}")
 
     def setRange(self, low, high):
-        self.spin.setRange(low, high)
-        self.dial.setRange(low, high)
+        self.slider.setRange(low, high)
 
     def setSingleStep(self, step):
-        self.spin.setSingleStep(step)
-        self.dial.setSingleStep(step)
-        self.dial.setPageStep(step * 2)
+        self.slider.setSingleStep(step)
+        self.slider.setPageStep(step)
+
+    def setPrefix(self, text):
+        self._prefix = text
+        self.name_label.setText(text.strip())
+
+    def prefix(self):
+        return self._prefix
+
+    def setSuffix(self, text):
+        self._suffix = text
+        self.value_label.setText(f"{self.slider.value()}{text.strip()}")
 
     def setToolTip(self, text):
         super().setToolTip(text)
-        self.spin.setToolTip(text)
-        self.dial.setToolTip(text)
-
-    def __getattr__(self, name):
-        if name in {"spin", "dial"}:
-            raise AttributeError(name)
-        return getattr(self.spin, name)
+        for widget in (self.name_label, self.slider, self.value_label):
+            widget.setToolTip(text)
 
 
 class FloatingPanelHandle(QLabel):
@@ -866,6 +883,8 @@ class MainWindow(QMainWindow):
         self.lasso_locator = None
         self.current_stage_name = ""
         self._build_ui()
+        self.setAcceptDrops(True)
+        self._init_tool_reorder()
         self._apply_ui_language()
         self._restore_settings()
         if self.settings_store.contains("workspace_background"):
@@ -987,6 +1006,9 @@ class MainWindow(QMainWindow):
         failure_cases.set_auto_save(self.save_failures_action.isChecked())
         self.save_failures_action.toggled.connect(self._set_save_failures)
         settings_menu.addAction("Open failure cases folder / תיקיית מקרי כשל", self._open_failure_cases_folder)
+        help_menu = self.menuBar().addMenu("Help")
+        help_menu.addAction("Help…", self._show_help)
+        help_menu.addAction("About…", self._show_about)
         overlay_action = view_menu.addAction("Show patient and file name / הצג שם מטופל וקובץ")
         overlay_action.setCheckable(True)
         overlay_action.setChecked(self.settings_store.value("show_document_overlay", True, type=bool))
@@ -1414,7 +1436,7 @@ class MainWindow(QMainWindow):
         self.smooth_selection_button.setCheckable(True)
         self.smooth_selection_button.clicked.connect(self._start_smooth_tool)
         self.smooth_selection_button.setEnabled(False)
-        self.smooth_strength = DialSpinBox()
+        self.smooth_strength = SliderSpinBox()
         self.smooth_strength.setRange(10, 100)
         self.smooth_strength.setSingleStep(10)
         self.smooth_strength.setValue(70)
@@ -1648,8 +1670,8 @@ class MainWindow(QMainWindow):
         self.draw_direction = QComboBox()
         self.draw_direction.addItems(["Add", "Subtract"])
         sculpt_row.addWidget(self.draw_direction)
-        self.auto_smooth = DialSpinBox()
-        self.hardness = DialSpinBox()
+        self.auto_smooth = SliderSpinBox()
+        self.hardness = SliderSpinBox()
         self.ignore_smooth_crossings = QCheckBox(self._t("Keep Smooth despite crossings / שמור החלקה גם בהצטלבות"))
         self.ignore_smooth_crossings.setToolTip(self._t(
             "Keep temporary Smooth strokes without the final crossing check. / שמירת החלקה זמנית ללא בדיקת הצטלבויות בסיום."
@@ -1783,8 +1805,13 @@ class MainWindow(QMainWindow):
         self.document_overlay.setObjectName("document_overlay")
         self.document_overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.document_overlay.setStyleSheet(
-            "QLabel#document_overlay { color: #e8edf2; background: rgba(20, 24, 28, 140); border-radius: 4px;"
-            " padding: 4px 8px; font-size: 12px; }")
+            "QLabel#document_overlay { color: #e8edf2; background: transparent; padding: 2px 4px;"
+            " font-family: 'Segoe UI Semibold', 'Segoe UI', sans-serif; font-size: 13px; letter-spacing: 0.3px; }")
+        shadow = QGraphicsDropShadowEffect(self.document_overlay)
+        shadow.setBlurRadius(6)
+        shadow.setOffset(0, 1)
+        shadow.setColor(QColor(0, 0, 0, 200))
+        self.document_overlay.setGraphicsEffect(shadow)
         self.document_overlay.move(10, 10)
         self.document_overlay.hide()
         self._document_overlay_text = None
@@ -1873,6 +1900,147 @@ class MainWindow(QMainWindow):
 
     def _t(self, text):
         return localized_label(text, self.ui_language)
+
+    ABOUT_TEXT = (
+        "Dental Model Builder turns intraoral STL scans into clean, printable dental models. It recognizes the "
+        "teeth, trims the gingival margin and builds hollow, horseshoe or full-base models, then checks that "
+        "every model is closed and ready to print.\n\n"
+        "It also repairs holes, sculpts the surface, engraves patient names, adds library teeth, pairs the jaws "
+        "with an occlusion preview, and processes whole folders of scans in a batch or in the background."
+    )
+
+    HELP_HTML = """
+    <h2>Dental Model Builder · Help</h2>
+    <h3>Getting started</h3>
+    <ol>
+      <li><b>Open scan…</b> (Ctrl+O) loads an intraoral STL. <b>Open printable for editing…</b> opens a finished model.
+          You can also drag a file into the window.</li>
+      <li>Choose the model type (Hollow, Horseshoe or Full Base) and press <b>Create model</b>.</li>
+      <li>Review the result, then <b>Export</b> (Ctrl+E). Save (Ctrl+S) keeps the model in the catalog.</li>
+    </ol>
+    <h3>Editing tools (right-hand column)</h3>
+    <ul>
+      <li><b>Brush / Lasso</b>: hold <b>Shift</b> and paint or draw to select an area. Delete, Delete &amp; Fill and Fill
+          appear once something is selected.</li>
+      <li><b>Smooth / Add</b>: hold <b>Shift</b> and drag over the model. Strength, Hardness and Auto Smooth are the sliders.
+          Alt polishes, Ctrl subtracts.</li>
+      <li><b>Add tooth</b>: pick a library tooth, click three points (both neighbors, then the gum), adjust with the gizmo and attach.</li>
+      <li><b>Engraving</b>: type the patient name, optionally pick a spot on the model, and choose engraved or raised letters.</li>
+      <li><b>Color Model</b> previews gums and teeth in a natural shade.</li>
+    </ul>
+    <h3>Panels</h3>
+    <p>Every panel docks to any edge or floats, and remembers its place. <b>View &gt; Reset panel layout</b> restores the defaults.
+       The Model Browser shows all loaded models, their opacity and visibility.</p>
+    <h3>Batch and Folder watch</h3>
+    <p><b>Batch</b> prepares many scans at once and keeps a report you can reopen. <b>Folder watch</b> watches a folder and
+       builds new scans in the background. Failed models can be saved for diagnosis (Settings).</p>
+    <h3>Tips</h3>
+    <ul>
+      <li>UNSAVED appears at the top left of the work window until the model is saved.</li>
+      <li>Hover over any icon to see what it does.</li>
+    </ul>
+    """
+
+    def _show_help(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self._t("Help"))
+        dialog.resize(640, 640)
+        layout = QVBoxLayout(dialog)
+        view = QTextBrowser()
+        view.setOpenExternalLinks(False)
+        view.setHtml(self.HELP_HTML)
+        layout.addWidget(view)
+        close = QPushButton(self._t("Close"))
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
+        dialog.exec()
+
+    def _show_about(self):
+        from . import __version__
+        from .splash import StartupSplash
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self._t("About Dental Model Builder"))
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(0, 0, 0, 12)
+        splash = StartupSplash(__version__)
+        art = QLabel()
+        art.setPixmap(splash.art_pixmap(width=720))
+        layout.addWidget(art)
+        text = QLabel(self.ABOUT_TEXT + f"\n\nVersion {__version__}  ·  Created by Rubinov Lior")
+        text.setWordWrap(True)
+        text.setContentsMargins(24, 8, 24, 0)
+        layout.addWidget(text)
+        close = QPushButton(self._t("Close"))
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
+        splash.deleteLater()
+        dialog.exec()
+
+    # --- reorderable tool icons -------------------------------------------------------------
+    def _tool_buttons(self):
+        layout = self._tools_layout
+        return [(i, layout.itemAt(i).widget()) for i in range(layout.count())
+                if isinstance(layout.itemAt(i).widget(), QToolButton)]
+
+    def _init_tool_reorder(self):
+        self._tool_drag = None
+        for _, button in self._tool_buttons():
+            button.setProperty("tool_key", button.toolTip() or button.text())
+            button.installEventFilter(self)
+        self._default_tool_order = [b.property("tool_key") for _, b in self._tool_buttons()]
+        saved = self.settings_store.value("tool_order")
+        if isinstance(saved, str):
+            saved = [saved]
+        if saved:
+            self._apply_tool_order(list(saved))
+
+    def _apply_tool_order(self, keys):
+        """Re-seat the tool buttons in the slots they already occupy; dividers and spacers stay put."""
+        layout = self._tools_layout
+        slots = self._tool_buttons()
+        rank = {key: n for n, key in enumerate(keys)}
+        ordered = sorted((b for _, b in slots), key=lambda b: rank.get(b.property("tool_key"), len(rank)))
+        for _, button in slots:
+            layout.removeWidget(button)
+        for (index, _), button in zip(slots, ordered):
+            layout.insertWidget(index, button, 0, Qt.AlignmentFlag.AlignHCenter)
+
+    def _save_tool_order(self):
+        self.settings_store.setValue("tool_order", [b.property("tool_key") for _, b in self._tool_buttons()])
+
+    def _tool_drag_event(self, button, event):
+        kind = event.type()
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            self._tool_drag = [button, event.globalPosition().toPoint(), False]
+        elif kind == QEvent.Type.MouseMove and self._tool_drag and self._tool_drag[0] is button:
+            state = self._tool_drag
+            here = event.globalPosition().toPoint()
+            if not state[2] and (here - state[1]).manhattanLength() < 12:
+                return False
+            state[2] = True
+            layout = self._tools_layout
+            container = layout.parentWidget()
+            local = container.mapFromGlobal(here)
+            vertical = layout.direction() in (QBoxLayout.Direction.TopToBottom, QBoxLayout.Direction.BottomToTop)
+            for index, other in self._tool_buttons():
+                if other is button or not other.isVisible():
+                    continue
+                span = other.geometry()
+                if (span.top() <= local.y() <= span.bottom()) if vertical else (span.left() <= local.x() <= span.right()):
+                    current = layout.indexOf(button)
+                    layout.removeWidget(button)
+                    layout.insertWidget(index, button, 0, Qt.AlignmentFlag.AlignHCenter)
+                    del current
+                    break
+            return True
+        elif kind == QEvent.Type.MouseButtonRelease and self._tool_drag and self._tool_drag[0] is button:
+            moved = self._tool_drag[2]
+            self._tool_drag = None
+            if moved:
+                self._save_tool_order()
+                return True  # a drag must not also click the tool
+        return False
 
     def _refresh_document_overlay(self):
         show = self.settings_store.value("show_document_overlay", True, type=bool)
@@ -2307,6 +2475,8 @@ class MainWindow(QMainWindow):
 
     def _reset_panel_layout(self):
         self.settings_store.remove("docks")
+        self.settings_store.remove("tool_order")
+        self._apply_tool_order(self._default_tool_order)
         for dock, area in ((self._settings_dock, Qt.DockWidgetArea.LeftDockWidgetArea),
                            (self.mesh_tools_strip, Qt.DockWidgetArea.RightDockWidgetArea),
                            (self.reference_dock, Qt.DockWidgetArea.RightDockWidgetArea),
@@ -4898,6 +5068,10 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, watched, event):
         self._restore_panel_when_shown(watched, event)
+        if (isinstance(watched, QToolButton) and watched.property("tool_key") is not None
+                and event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove, QEvent.Type.MouseButtonRelease)
+                and hasattr(self, "_tool_drag") and self._tool_drag_event(watched, event)):
+            return True
         viewport = hasattr(self, "plotter") and watched is self.plotter.interactor
         if viewport and event.type() == QEvent.Type.Resize:
             self._schedule_side_panels()
@@ -7247,6 +7421,28 @@ class MainWindow(QMainWindow):
             return
         self._confirm_document_change(lambda: self.load_scan(path))
 
+    def _dropped_mesh_path(self, event):
+        for url in event.mimeData().urls():
+            if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in {".stl", ".obj", ".ply"}:
+                return url.toLocalFile()
+        return None
+
+    def dragEnterEvent(self, event):
+        if not self.busy and self._dropped_mesh_path(event) is not None:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        path = self._dropped_mesh_path(event)
+        if path is None or self.busy:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        converted = self._convert_import(path)
+        if converted is not None:
+            QTimer.singleShot(0, lambda: self._confirm_document_change(lambda: self.load_scan(converted)))
+
     @Slot()
     def open_printable_stl(self) -> None:
         if self.busy:
@@ -7817,6 +8013,7 @@ class MainWindow(QMainWindow):
                     ("engraving_height_mm", "גובה האותיות (מ״מ)", "גובה פיזי של האותיות על המודל."),
                     ("engraving_depth_mm", "עומק (מ״מ)", "עומק החריטה בתוך הדופן."),
                     ("engraving_autofit", "התאמת גודל", "התאם את גובה האותיות לפי שטח הדופן הזמין."),
+                    ("engraving_raised", "אותיות מוגבהות", "האותיות בולטות מהדופן במקום להיחרט בתוכה. המיקום נקבע אוטומטית באותו מקום של החריטה."),
                 ),
                 "מיקום": (
                     ("engraving_side", "צד החריטה", "בחר חריטה מימין, משמאל או בשני הצדדים."),
@@ -8983,6 +9180,7 @@ class MainWindow(QMainWindow):
             engraving_autofit=self.engraving_autofit.isChecked(),
             engraving_side=self.engraving_side.currentData(),
             engraving_auto_molar=self.engraving_auto_molar.isChecked(),
+            engraving_raised=self.engraving_raised.isChecked(),
         )
 
     @Slot()

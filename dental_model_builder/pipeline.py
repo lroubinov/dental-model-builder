@@ -87,6 +87,7 @@ class ModelSettings:
     engraving_autofit: bool = True
     engraving_side: str = "both"
     engraving_auto_molar: bool = True
+    engraving_raised: bool = False
     local_margin_edits: tuple = ()
     local_tooth_edits: tuple = ()
     local_cut_strokes: tuple = ()
@@ -2416,7 +2417,7 @@ class DentalModelPipeline:
                 font=settings.engraving_font, forward_mm=settings.engraving_forward_mm,
                 gum_gap_mm=settings.engraving_gum_gap_mm, autofit=settings.engraving_autofit,
                 wall_side=settings.engraving_side, auto_molar=settings.engraving_auto_molar,
-                protected_surface=protected_surface,
+                raised=settings.engraving_raised, protected_surface=protected_surface,
                 progress=lambda stage: self.progress(f"Engraving patient name · {stage}", 96),
             )
         except (ImportError, ValueError, RuntimeError) as error:

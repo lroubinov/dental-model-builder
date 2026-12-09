@@ -1120,11 +1120,43 @@ def _separate_touching_edges(solid, mesh):
     return None
 
 
+def automatic_raised_sites(mesh, text, *, hollow, protected_surface=None, **options):
+    """Picked-spot style placements (origin, outward normal, up) for raised letters, taken from the
+    positions the automatic engraving plan chooses on each wall."""
+    options.setdefault("manual_placement", None)
+    cutters, height = automatic_engraving_plan(mesh, text, hollow=hollow, protected_surface=protected_surface, **options)
+    if not cutters:
+        raise ValueError("No safe place was found for raised letters.")
+    centers = np.array([cutter.bounds.mean(axis=0) for cutter, _ in cutters])
+    from scipy.spatial import cKDTree
+
+    # Nearest surface triangle by centroid (no rtree dependency); the draping step refines the exact contact.
+    _, triangles = cKDTree(mesh.triangles_center).query(centers)
+    sites = []
+    for center, triangle in zip(centers, triangles):
+        normal = mesh.face_normals[triangle]
+        point = center - normal * float((center - mesh.triangles_center[triangle]) @ normal)
+        sites.append((point, normal, np.array([0., 0., 1.])))
+    return sites, height
+
+
 def engrave_name(mesh, text, *, cut_height=None, rear_rotation=None, hollow=False,
                  text_height=None, depth=0.30, font="Arial", forward_mm=6.0, gum_gap_mm=0.15,
                  autofit=True, wall_side="both", manual_placement=None, auto_molar=True, protected_surface=None,
                  progress=None, freehand=False, prepared_plan=None, raised=False):
-    if raised and (manual_placement is None or not freehand):
+    if raised and manual_placement is None:
+        # No picked spot (Batch, Folder Watch): find where the automatic engraving would go and
+        # raise the letters on the same wall, one pass per wall.
+        sites, found_height = automatic_raised_sites(
+            mesh, text, cut_height=cut_height, rear_rotation=rear_rotation, hollow=hollow,
+            text_height=text_height, depth=depth, font=font, forward_mm=forward_mm, gum_gap_mm=gum_gap_mm,
+            autofit=autofit, wall_side=wall_side, auto_molar=auto_molar, protected_surface=protected_surface)
+        result = mesh
+        for placement in sites:
+            result = engrave_name(result, text, hollow=hollow, text_height=found_height, depth=depth, font=font,
+                                  manual_placement=placement, freehand=True, raised=True, progress=progress)
+        return result
+    if raised and not freehand:
         raise ValueError("Raised letters need a picked position. Use Pick engraving spot and click the surface.")
     options = dict(raised=raised, cut_height=cut_height, rear_rotation=rear_rotation, hollow=hollow,
                    text_height=text_height, depth=depth, font=font, forward_mm=forward_mm,

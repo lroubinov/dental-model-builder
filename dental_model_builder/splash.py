@@ -122,6 +122,11 @@ class StartupSplash(QWidget):
         painter.drawText(QRectF(VERSION_POS.x() - 140, VERSION_POS.y() - 16, 140, 22),
                          Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"Version {self.version}")
 
+    def art_pixmap(self, width: int = 720) -> QPixmap:
+        """The artwork alone (no progress label or bar), for the About window."""
+        painter_pixmap = QPixmap(self.art)
+        return painter_pixmap.scaledToWidth(width, Qt.TransformationMode.SmoothTransformation)
+
     def render_preview(self, progress: float, status: str) -> QPixmap:
         pixmap = QPixmap(self.size())
         painter = QPainter(pixmap)
