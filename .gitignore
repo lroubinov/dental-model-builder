@@ -30,3 +30,4 @@ Batch reports/
 *.png
 *.jpg
 !/dental_model_builder/dental-materials.png
+!/dental_model_builder/assets/splash_art.png

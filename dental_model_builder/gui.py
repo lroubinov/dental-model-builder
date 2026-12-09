@@ -1678,6 +1678,8 @@ class MainWindow(QMainWindow):
         self.reference_layer_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.reference_layer_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.reference_layer_scroll.setWidget(self.reference_opacity_rows)
+        self.reference_layer_scroll.setMinimumHeight(140)
+        self.reference_layer_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.reference_panel_layout.addWidget(self.reference_layer_scroll)
         contacts = mesh_tool_button("מפת מגעים", "arch_contacts")
         contacts.clicked.connect(self._show_reference_contacts)
@@ -1767,6 +1769,13 @@ class MainWindow(QMainWindow):
         self.reference_dock.setWidget(self.reference_panel)
         self._models_panel_collapsed = False
         self.reference_dock.setMinimumWidth(300)
+        self.reference_dock.setMaximumWidth(460)
+        grip = QLabel("⋯", self.reference_dock)  # a slim drag handle instead of a title bar
+        grip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        grip.setFixedHeight(10)
+        grip.setCursor(Qt.CursorShape.SizeAllCursor)
+        grip.setToolTip(self._t("Model Browser"))
+        self.reference_dock.setTitleBarWidget(grip)
         self.reference_dock.setProperty("side_attached", False)
         self.reference_dock.installEventFilter(self)
         fresh = not self.settings_store.contains("docks/reference_models_dock/area")
@@ -2462,7 +2471,6 @@ class MainWindow(QMainWindow):
         self.reference_layer_scroll.setWidget(replacement)
         previous.deleteLater()
         self.reference_opacity_rows = replacement
-        self.reference_layer_scroll.setFixedHeight(min(330, max(38, replacement.sizeHint().height())))
         scrollbar.setValue(scroll_position)
         has_crowns = bool(self.current_preview_mesh is not None
                           and self.current_preview_mesh.metadata.get("attached_crowns"))
@@ -10445,12 +10453,17 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, self._t('Export complete'), f"{destination}\n\n{check}")
 
 
-def main() -> None:
+def main(app=None, splash=None) -> None:
+    def progress(text, percent):
+        if splash is not None:
+            splash.update_status(text, percent)
+
     if sys.platform == "win32":
         from ctypes import windll
 
         windll.shell32.SetCurrentProcessExplicitAppUserModelID("OpenDentalTools.DentalModelBuilder")
-    app = QApplication(sys.argv)
+    app = app or QApplication(sys.argv)
+    progress("Preparing the workspace…", 55)
     app.setWindowIcon(QIcon(str(Path(__file__).with_name("dental-model.ico"))))
     app.setApplicationName("Dental Model Builder")
     app.setOrganizationName("OpenDentalTools")
@@ -10461,7 +10474,10 @@ def main() -> None:
     lock = QLockFile(str(storage / "desktop.lock"))
     lock.setStaleLockTime(0)
     if not lock.tryLock(0):
+        if splash is not None:
+            splash.finish()
         return
+    progress("Checking the local catalog…", 65)
     if not os.environ.get("DENTAL_MODEL_DATA"):
         legacy = legacy_data_root()
         if legacy != storage and legacy.is_dir():
@@ -10498,9 +10514,15 @@ def main() -> None:
         sys.excepthook = report_exception
         try:
             log.write(f"Dental Model Builder desktop · Python {sys.version.split()[0]}\n")
+            progress("Recovering the folder watch queue…", 75)
             WatchQueue(storage).recover()
+            progress("Building the interface…", 85)
             window = MainWindow()
-            window.show()
+            progress("Opening the workspace…", 97)
+            if splash is not None:
+                splash.finish(window)
+            else:
+                window.show()
             status = app.exec()
         finally:
             sys.excepthook = default_hook
