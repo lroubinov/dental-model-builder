@@ -1,7 +1,7 @@
 """Dental Model Builder public API."""
 
 __all__ = ["DentalModelPipeline", "ModelSettings", "PipelineResult"]
-__version__ = "1.0.2"
+__version__ = "1.1.0"
 
 
 def __getattr__(name):

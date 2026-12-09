@@ -76,6 +76,9 @@ _icons = {
 }
 
 
+_icon_colors = {"color": ("#ff4d6d", "#3fa7ff", "#ffd23f")}
+
+
 def mesh_tool_button(text, symbol):
     pixmap = QPixmap(64, 64)
     pixmap.fill(Qt.GlobalColor.transparent)
@@ -85,7 +88,16 @@ def mesh_tool_button(text, symbol):
     painter.translate(2, 2)
     painter.setPen(QPen(QColor("#e2e7ed"), 1.65, Qt.PenStyle.SolidLine,
                         Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-    for stroke in _icons[symbol]:
+    colors = _icon_colors.get(symbol)
+    for index, stroke in enumerate(_icons[symbol]):
+        if colors:
+            fill = QColor(colors[index % len(colors)])
+            painter.setPen(QPen(fill.lighter(125), 1.2, Qt.PenStyle.SolidLine,
+                                Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            fill.setAlpha(170)
+            painter.setBrush(fill)
+            painter.drawPolygon(QPolygonF([QPointF(*point) for point in stroke]))
+            continue
         painter.drawPolyline(QPolygonF([QPointF(*point) for point in stroke]))
     painter.end()
     button = QToolButton()

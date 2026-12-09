@@ -22,7 +22,7 @@ import numpy as np
 import pyvista as pv
 import trimesh
 from PySide6.QtCore import QEvent, QItemSelectionModel, QLibraryInfo, QLockFile, QObject, QPoint, QPointF, QRect, QSettings, QSize, QSignalBlocker, QThread, QTimer, QTranslator, Qt, QUrl, Signal, Slot
-from PySide6.QtGui import QAction, QBrush, QCloseEvent, QColor, QDesktopServices, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QAction, QBrush, QCloseEvent, QColor, QDesktopServices, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -251,6 +251,45 @@ class ScrollSafeSpinBox(QSpinBox):
         event.ignore()
 
 
+class DocumentOverlay(QWidget):
+    """Patient and file name drawn straight onto the viewport: bold text with a dark outline, no background."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+        self._lines = []
+        self._font = QFont("Segoe UI", 12)
+        self._font.setWeight(QFont.Weight.Bold)
+
+    def text(self):
+        return "\n".join(self._lines)
+
+    def setText(self, text):
+        self._lines = [line for line in text.split("\n") if line]
+
+    def adjustSize(self):
+        metrics = QFontMetrics(self._font)
+        width = max((metrics.horizontalAdvance(line) for line in self._lines), default=0) + 12
+        self.resize(width, metrics.height() * len(self._lines) + 8)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        metrics = QFontMetrics(self._font)
+        for index, line in enumerate(self._lines):
+            path = QPainterPath()
+            path.addText(6, 4 + metrics.ascent() + index * metrics.height(), self._font, line)
+            painter.setPen(QPen(QColor(0, 0, 0, 230), 3.2, Qt.PenStyle.SolidLine,
+                                Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#ffffff") if index else QColor("#9fe3ff"))
+            painter.drawPath(path)
+
+
 class SliderSpinBox(QWidget):
     """A Lightroom-style row: name, horizontal slider, value. It offers the QSpinBox calls the panel uses."""
 
@@ -263,15 +302,15 @@ class SliderSpinBox(QWidget):
         row.setSpacing(6)
         self._prefix = self._suffix = ""
         self.name_label = QLabel()
-        self.name_label.setMinimumWidth(70)
+        self.name_label.setFixedWidth(84)
         self.slider = QSlider(Qt.Orientation.Horizontal)
-        self.slider.setMinimumWidth(110)
+        self.slider.setFixedWidth(130)
         self.slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.value_label = QLabel()
-        self.value_label.setMinimumWidth(38)
+        self.value_label.setFixedWidth(40)
         self.value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         row.addWidget(self.name_label)
-        row.addWidget(self.slider, 1)
+        row.addWidget(self.slider)
         row.addWidget(self.value_label)
         self.slider.valueChanged.connect(self._changed)
 
@@ -1801,17 +1840,7 @@ class MainWindow(QMainWindow):
         preview_layout.addLayout(viewport_row, 1)
         self.view_cube = ViewCube(self.plotter, self._home_camera)
         # Patient and file name sit inside the work window, top left, like the camera controls.
-        self.document_overlay = QLabel(self.plotter.interactor)
-        self.document_overlay.setObjectName("document_overlay")
-        self.document_overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.document_overlay.setStyleSheet(
-            "QLabel#document_overlay { color: #e8edf2; background: transparent; padding: 2px 4px;"
-            " font-family: 'Segoe UI Semibold', 'Segoe UI', sans-serif; font-size: 13px; letter-spacing: 0.3px; }")
-        shadow = QGraphicsDropShadowEffect(self.document_overlay)
-        shadow.setBlurRadius(6)
-        shadow.setOffset(0, 1)
-        shadow.setColor(QColor(0, 0, 0, 200))
-        self.document_overlay.setGraphicsEffect(shadow)
+        self.document_overlay = DocumentOverlay(self.plotter.interactor)
         self.document_overlay.move(10, 10)
         self.document_overlay.hide()
         self._document_overlay_text = None
@@ -2049,6 +2078,8 @@ class MainWindow(QMainWindow):
         if name == self._t("No scan loaded"):
             name = ""
         unsaved = bool(name) and self._document_has_changes()
+        if patient and patient.lower() in name.lower().replace("_", " "):
+            patient = ""
         text = "\n".join(part for part in (patient, name, "UNSAVED" if unsaved else "") if part) if show else ""
         if text == self._document_overlay_text:
             return
