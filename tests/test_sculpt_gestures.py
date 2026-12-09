@@ -370,7 +370,7 @@ def test_drop_opens_a_mesh_file_and_help_about_exist(tmp_path, monkeypatch):
     window.dragEnterEvent(event2)
     event2.ignore.assert_called_once()
     titles = [action.text() for menu in window.menuBar().findChildren(QMenu) for action in menu.actions()]
-    assert "Help…" in titles and "About…" in titles
+    assert "Help…" in titles and "About…" in titles and "Export settings…" in titles
     window.close()
 
 

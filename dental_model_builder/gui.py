@@ -1045,6 +1045,10 @@ class MainWindow(QMainWindow):
         failure_cases.set_auto_save(self.save_failures_action.isChecked())
         self.save_failures_action.toggled.connect(self._set_save_failures)
         settings_menu.addAction("Open failure cases folder / תיקיית מקרי כשל", self._open_failure_cases_folder)
+        file_menu_for_export = next((a.menu() for a in self.menuBar().actions() if a.menu() and a.text().replace("&", "") == "File"), None)
+        if file_menu_for_export is not None:
+            file_menu_for_export.addSeparator()
+            file_menu_for_export.addAction("Export settings…", self._show_export_settings)
         help_menu = self.menuBar().addMenu("Help")
         help_menu.addAction("Help…", self._show_help)
         help_menu.addAction("About…", self._show_about)
@@ -1753,7 +1757,10 @@ class MainWindow(QMainWindow):
         tools(self.find_brackets_button, self.add_tooth_button, self.remove_tooth_button)
         self.print_support_button = mesh_tool_button("Print supports…", "support")
         self.print_support_button.clicked.connect(self._open_print_support)
-        tools(self.print_support_button, self.color_model)
+        self.export_settings_button = mesh_tool_button("Export settings", "settings")
+        self.export_settings_button.setToolTip(self._t("Export settings: file naming / הגדרות ייצוא: שם קובץ"))
+        self.export_settings_button.clicked.connect(self._show_export_settings)
+        tools(self.print_support_button, self.color_model, self.export_settings_button)
         self.reference_models = {}
         self._model_layer_ranks = {None: 0}
         self.reference_export_meshes = {}
@@ -3813,6 +3820,46 @@ class MainWindow(QMainWindow):
 
         self._run_reference_task("בודק ומכין את הזוג להדפסה…",
                                  build_export, write_pair)
+
+    def _export_file_stem(self, patient, jaw, model_type="", date=None, source=""):
+        from .export_naming import render_name
+
+        template = self.settings_store.value("export_name_template", "{patient}_{jaw}", type=str)
+        return render_name(template, patient=patient, jaw=jaw, date=date, model_type=model_type, source=source)
+
+    def _batch_export_stem(self, item):
+        patient, date, jaw, _ = scan_details(item.source)
+        patient = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", patient).strip(" .") or "model"
+        return self._export_file_stem(patient, jaw, getattr(item, "model_type", ""), date, item.source)
+
+    def _show_export_settings(self):
+        from .export_naming import DEFAULT_TEMPLATE, render_name
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self._t("Export settings"))
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(self._t(
+            "File name template for exported models. Tokens: {patient} {date} {jaw} {type} {source}")))
+        field = QLineEdit(self.settings_store.value("export_name_template", DEFAULT_TEMPLATE, type=str))
+        layout.addWidget(field)
+        preview = QLabel()
+        layout.addWidget(preview)
+
+        def refresh():
+            preview.setText(self._t("Example: ") + render_name(
+                field.text(), patient="Cohen Dana", jaw="upper", date="2026-12-09", model_type="Hollow") + ".stl")
+
+        field.textChanged.connect(refresh)
+        refresh()
+        reset = QPushButton(self._t("Reset to default"))
+        reset.clicked.connect(lambda: field.setText(DEFAULT_TEMPLATE))
+        layout.addWidget(reset, 0, Qt.AlignmentFlag.AlignLeft)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.settings_store.setValue("export_name_template", field.text().strip() or DEFAULT_TEMPLATE)
 
     def _export_patient_name(self, mesh):
         patient = mesh.metadata.get("catalog_patient") or (scan_details(self.source_path)[0] if self.source_path else "")
@@ -8752,7 +8799,7 @@ class MainWindow(QMainWindow):
             return
         if chosen is not None and chosen is export:
             try:
-                count, errors = run.export_ready()
+                count, errors = run.export_ready(self._batch_export_stem)
             except OSError as exc:
                 QMessageBox.critical(self, self._t('Batch export'), str(exc))
             else:
@@ -10813,7 +10860,7 @@ class MainWindow(QMainWindow):
                 return
         self.plotter.remove_actor("thin_hollow_rim", render=False)
         jaw = self._export_jaw_name(mesh, self.source_path)
-        stem = (f"{patient}_{jaw.upper()}.stl" if jaw in ("upper", "lower")
+        stem = (self._export_file_stem(patient, jaw, model_type) + ".stl" if jaw in ("upper", "lower")
                 else f"{self.source_path.stem}_printable.stl" if self.source_path else "printable_model.stl")
         if draft:
             stem = f"{self.source_path.stem if self.source_path else 'model'}_draft.stl"

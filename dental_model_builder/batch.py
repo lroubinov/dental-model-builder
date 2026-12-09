@@ -232,7 +232,7 @@ class BatchRun:
                 raise
             self.save_report()
 
-    def export_ready(self):
+    def export_ready(self, name_for=None):
         """Publish ready models beside the staging folder without replacing files."""
         count = 0
         errors = []
@@ -245,7 +245,7 @@ class BatchRun:
             source = self.folder / item.artifact
             started = perf_counter()
             try:
-                target = copy_unique(source, destination)
+                target = copy_unique(source, destination, name_for(item) if name_for else None)
             except OSError as exc:
                 errors.append(f"{Path(item.source).name}: {exc}")
                 continue
@@ -332,10 +332,11 @@ def merge_batches(runs, destination_root=None, *, name=None, absorb=True):
     return merged
 
 
-def copy_unique(source, destination):
+def copy_unique(source, destination, stem=None):
+    stem = stem or source.stem
     with source.open("rb") as original:
         for number in range(1, 10000):
-            name = source.name if number == 1 else f"{source.stem}_{number}{source.suffix}"
+            name = f"{stem}{source.suffix}" if number == 1 else f"{stem}_{number}{source.suffix}"
             output = destination / name
             try:
                 target = output.open("xb")

@@ -49,3 +49,12 @@ def test_merge_batches_absorbs_the_old_runs(tmp_path):
     assert not first.folder.exists() and not second.folder.exists()
     assert (merged.folder / merged.items[0].artifact).read_bytes() == b"solid x"
 
+
+
+def test_export_file_name_template():
+    from dental_model_builder.export_naming import render_name
+
+    assert render_name("{patient}_{date}_{jaw}", patient="Cohen Dana", jaw="upper", date="2026-12-09") == "Cohen Dana_2026-12-09_UPPER"
+    assert render_name("{patient}_{jaw}", patient="A", jaw=None) == "A"
+    assert render_name("{patient}/{unknown}x", patient="A", jaw="lower") == "A_x"
+    assert render_name("", patient="", jaw=None) == "model"
