@@ -43,6 +43,8 @@ _english_to_hebrew = {
     "Rebuild repaired scan": "בנה מודל מהסריקה המתוקנת",
     "Export printable STL": "ייצא מודל להדפסה",
     "Export printable": "ייצא מודל להדפסה",
+    "Export": "ייצוא",
+    "All ready": "כל המוכנים",
     "Export all ready / ייצא את כל המוכנים": "ייצא את כל המוכנים",
     "No ready models are waiting to be exported.": "אין מודלים מוכנים שממתינים לייצוא.",
     "PROCESSING STAGE": "שלב העיבוד",
