@@ -153,7 +153,7 @@ def test_selection_dock_follows_marked_faces(tmp_path, monkeypatch):
     window.pending_face_mask[:20] = True
     window._draw_selection_preview()
     dock = window._selection_dock
-    assert dock.isVisible() and set(window._selection_buttons) == {"delete", "delete_fill", "fill"}
+    assert dock.isVisible() and set(window._selection_buttons) == {"delete", "delete_fill", "fill", "spacer"}
     assert window._selection_count.text() == "20"
     window.pending_face_mask[:] = False
     window._draw_selection_preview()
@@ -417,4 +417,34 @@ def test_sculpt_modes_are_smooth_flatten_add_with_shrink_and_simplify_options(tm
     assert not window.simplify_mesh.isChecked()
     assert all(window.smooth_mode.itemData(i, Qt.ItemDataRole.ToolTipRole) for i in range(3))
     assert "Undo" in window.undo_edit_button.toolTip() and len(window.reset_edit_button.toolTip()) > 30
+    window.close()
+
+
+def test_retainer_spacer_raises_the_marked_scan_area(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
+    monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(str(tmp_path / "s.ini"), QSettings.Format.IniFormat))
+    monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
+    monkeypatch.setattr(gui.QInputDialog, "getDouble", lambda *args, **kwargs: (0.3, True))
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    mesh = trimesh.creation.icosphere(subdivisions=4, radius=5)
+    window.source_mesh = mesh
+    window._initialize_manual_edit(mesh)
+    window._display_mesh(mesh, "Loaded scan")
+    centers = mesh.triangles_center
+    window.pending_face_mask = np.zeros(len(mesh.faces), dtype=bool)
+    window.pending_face_mask[centers[:, 2] > 3.6] = True
+    before = window.source_mesh.vertices.copy()
+    window._add_retainer_spacer()
+    until = time.monotonic() + 20
+    while (window.printable_edit_thread is not None or window.busy) and time.monotonic() < until:
+        app.processEvents()
+        time.sleep(.005)
+    after = window.source_mesh.vertices
+    grown = np.linalg.norm(after, axis=1) - np.linalg.norm(before, axis=1)
+    assert grown.max() > 0.15, window.cleanup_status.text()
+    assert (grown < -1e-6).sum() == 0
+    monkeypatch.setattr(gui.MainWindow, "_confirm_document_change", lambda self, proceed, *args, **kwargs: proceed())
     window.close()

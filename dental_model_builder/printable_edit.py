@@ -1858,6 +1858,56 @@ def smooth_patch_offsets(original, selected_faces, movable, strength, brush_radi
     raise ModelBuildError("Smoothing would fold a triangle. Try a smaller selection.")
 
 
+def retainer_spacer_points(points, faces, selected, thickness):
+    """Raise the marked surface by `thickness` mm along its normals, fading to zero at the marked border.
+
+    The marked border stays where it is, so the added layer blends into the surrounding surface.
+    Returns a copy of `points`; vertices outside the marked faces keep their place.
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import dijkstra
+
+    points = np.asarray(points, dtype=float)
+    faces = np.asarray(faces)
+    selected = np.asarray(selected, dtype=np.int64)
+    if not len(selected) or thickness <= 0:
+        return points.copy()
+    marked_faces = faces[selected]
+    ids = np.unique(marked_faces)
+    local = np.searchsorted(ids, marked_faces)
+    # Vertices on the border of the marked patch: they belong to an edge used by a single marked face.
+    edges = np.sort(np.vstack((local[:, [0, 1]], local[:, [1, 2]], local[:, [2, 0]])), axis=1)
+    keys, inverse, counts = np.unique(edges[:, 0] * len(ids) + edges[:, 1], return_inverse=True, return_counts=True)
+    border_edges = edges[counts[inverse] == 1]
+    border = np.unique(border_edges)
+    unique_edges = np.column_stack((keys // len(ids), keys % len(ids)))
+    lengths = np.linalg.norm(points[ids[unique_edges[:, 0]]] - points[ids[unique_edges[:, 1]]], axis=1)
+    graph = coo_matrix((np.r_[lengths, lengths], (np.r_[unique_edges[:, 0], unique_edges[:, 1]],
+                                                  np.r_[unique_edges[:, 1], unique_edges[:, 0]])),
+                       shape=(len(ids), len(ids))).tocsr()
+    if len(border):
+        distance = dijkstra(graph, directed=False, indices=border, min_only=True)
+    else:
+        distance = np.full(len(ids), np.inf)
+    reach = float(np.max(distance[np.isfinite(distance)])) if np.isfinite(distance).any() else 1.
+    ramp = max(0.4, min(1.2, 0.5 * reach))
+    fade = np.clip(distance / ramp, 0., 1.)
+    fade = fade * fade * (3. - 2. * fade)
+    normals = sum_sculpt_normals(faces, trimesh.triangles.cross(points[faces]), len(points))[ids]
+    normals /= np.maximum(np.linalg.norm(normals, axis=1), 1e-12)[:, None]
+    shift = (thickness * fade)[:, None] * normals
+    # Average the shifts over neighbors twice so a noisy normal cannot leave a spike.
+    rows, cols = graph.nonzero()
+    degree = np.maximum(np.bincount(rows, minlength=len(ids)), 1)[:, None]
+    for _ in range(2):
+        mean = np.column_stack([np.bincount(rows, shift[cols, k], minlength=len(ids)) for k in range(3)]) / degree
+        shift = 0.5 * shift + 0.5 * mean
+        shift[distance <= 0] = 0.
+    result = points.copy()
+    result[ids] += shift
+    return result
+
+
 def flatten_offsets(points, faces, ids, movable, center, radius, strength):
     """Project the interior toward the plane supported by the outer brush area."""
     triangles = points[faces]

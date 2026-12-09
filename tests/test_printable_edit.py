@@ -834,3 +834,19 @@ def test_carving_a_folded_selection_preserves_the_unmarked_wall():
     assert changed[marked].any() and not changed[~marked].any()
     assert repaired.is_volume and repaired.body_count == 1
     assert repaired.volume < mesh.volume and repaired.euler_number == mesh.euler_number
+
+
+def test_retainer_spacer_raises_the_marked_patch_and_keeps_its_border():
+    from dental_model_builder.printable_edit import retainer_spacer_points
+
+    sphere = trimesh.creation.icosphere(subdivisions=4, radius=10.)
+    centers = sphere.triangles_center
+    selected = np.flatnonzero(centers[:, 2] > 8.0)
+    points = retainer_spacer_points(sphere.vertices, sphere.faces, selected, 0.3)
+    moved = np.linalg.norm(points - sphere.vertices, axis=1)
+    border = np.unique(sphere.faces[selected])
+    outside = np.setdiff1d(np.arange(len(points)), border)
+    assert np.all(moved[outside] == 0)
+    assert 0.2 < moved.max() <= 0.31
+    radial = np.linalg.norm(points, axis=1) - np.linalg.norm(sphere.vertices, axis=1)
+    assert radial[border].max() > 0.2 and radial.min() >= -1e-9

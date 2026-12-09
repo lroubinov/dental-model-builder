@@ -1431,6 +1431,8 @@ class MainWindow(QMainWindow):
         self.fill_hole_button = mesh_tool_button("Find & fill hole", "hole")
         self.fill_hole_button.setToolTip("מאתר פתחים ברשת ומדגיש את הפתח שתבחר לסגור.")
         self.fill_hole_button.clicked.connect(self._find_and_fill_hole)
+        self.retainer_spacer_button = mesh_tool_button("Retainer spacer", "spacer")
+        self.retainer_spacer_button.clicked.connect(self._add_retainer_spacer)
         self.remove_islands_button = mesh_tool_button("Remove islands", "islands")
         self.remove_islands_button.setToolTip("הסר חלקים מנותקים ושמור את הרשת הראשית")
         self.remove_islands_button.clicked.connect(self._remove_printable_islands)
@@ -6388,6 +6390,8 @@ class MainWindow(QMainWindow):
                  lambda: self._delete_marked_faces()),
                 ("fill", self.fill_hole_button, "Fill / מילוי: מאתר פתחים ברשת ופותח את בחירת הפתחים למילוי.",
                  lambda: self._find_and_fill_hole()),
+                ("spacer", self.retainer_spacer_button, "Retainer spacer / מרווח לקיבוע: מוסיף שכבת נפח קטנה על האזור המסומן, שדועכת לקצוות, כדי שהמודל לא ייתפס על חוט הקיבוע.",
+                 lambda: self._add_retainer_spacer()),
             ):
                 button = QToolButton(body)
                 button.setObjectName("mesh_tool")
@@ -6414,6 +6418,7 @@ class MainWindow(QMainWindow):
             self._selection_buttons["delete"].setEnabled(self.delete_only_button.isEnabled())
             self._selection_buttons["delete_fill"].setEnabled(self.apply_lasso_button.isEnabled())
             self._selection_buttons["fill"].setEnabled(self.fill_hole_button.isEnabled())
+            self._selection_buttons["spacer"].setEnabled(self.delete_only_button.isEnabled())
         dock.setVisible(has_selection)
 
     def _clear_pending_selection(self) -> None:
@@ -6448,6 +6453,37 @@ class MainWindow(QMainWindow):
             return
         self.pending_face_mask[:] = False
         self._remove_faces(selected, "Delete only")
+
+    def _add_retainer_spacer(self):
+        """Add a thin, edge-faded layer over the marked area, so a lingual retainer does not lock the model."""
+        from .printable_edit import retainer_spacer_points
+
+        if (self.busy or self.pending_face_mask is None
+                or (self.current_stage_name != "Loaded scan" and self.scan_edit_state is None)):
+            self.cleanup_status.setText("סמן את אזור הקיבוע בסריקה עם Brush או Lasso, ואז לחץ על מרווח לקיבוע.")
+            return
+        marked = np.flatnonzero(self.pending_face_mask & self.active_face_mask)
+        if not len(marked):
+            self.cleanup_status.setText("אין אזור מסומן. סמן את חוט הקיבוע עם Brush או Lasso.")
+            return
+        thickness, accepted = QInputDialog.getDouble(
+            self, self._t("Retainer spacer"), self._t("Added thickness (mm) / עובי הנפח המוסף (מ״מ)"),
+            self.settings_store.value("retainer_spacer_mm", 0.3, type=float), 0.05, 1.5, 2)
+        if not accepted:
+            return
+        self.settings_store.setValue("retainer_spacer_mm", thickness)
+        if not self._loaded_scan_editable():
+            self.cleanup_status.setText("מרווח לקיבוע זמין על הסריקה הטעונה, לפני בניית המודל.")
+            return
+        target = self._source_edit_mesh()
+        local = np.searchsorted(np.flatnonzero(self.active_face_mask), marked)
+        points = retainer_spacer_points(target.vertices, target.faces, local, thickness)
+        if not np.any(points != np.asarray(target.vertices)):
+            self.cleanup_status.setText("אין שינוי: האזור המסומן קטן מדי.")
+            return
+        self.pending_face_mask[:] = False
+        self._draw_selection_preview()
+        self._start_printable_edit(local, smooth=True, smoothed_vertices=points.copy(), operation="add_volume")
 
     @Slot()
     def _standing_option_clicked(self):
