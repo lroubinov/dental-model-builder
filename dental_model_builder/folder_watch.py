@@ -54,11 +54,12 @@ class WatchQueue:
             PRIMARY KEY (root, path)
         )""")
         # Serialise schema upgrades across the watcher and desktop processes.
-        if not any(row["name"] == "arrival_date" for row in db.execute("PRAGMA table_info(jobs)")):
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                if not any(row["name"] == "arrival_date" for row in db.execute("PRAGMA table_info(jobs)")):
-                    db.execute("ALTER TABLE jobs ADD COLUMN arrival_date TEXT")
+        for column, kind in (("arrival_date", "TEXT"), ("finished_at", "REAL")):
+            if not any(row["name"] == column for row in db.execute("PRAGMA table_info(jobs)")):
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if not any(row["name"] == column for row in db.execute("PRAGMA table_info(jobs)")):
+                        db.execute(f"ALTER TABLE jobs ADD COLUMN {column} {kind}")
         return db
 
     def configure(self, root, settings, destination=None):
@@ -205,7 +206,30 @@ class WatchQueue:
 
     def complete(self, job, state, detail=None):
         with closing(self._connect()) as db, db:
-            db.execute("UPDATE jobs SET state=?,detail=? WHERE id=?", (state, detail, job))
+            db.execute("UPDATE jobs SET state=?,detail=?,finished_at=? WHERE id=?",
+                       (state, detail, time.time() if state in ("done", "failed") else None, job))
+
+    def activity_since(self, since):
+        """Jobs finished after `since` (epoch seconds): what the background watcher did while the window was closed."""
+        if not (self.storage / "watch.sqlite3").is_file():
+            return []
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                "SELECT path,state,detail,finished_at FROM jobs WHERE finished_at > ? ORDER BY finished_at", (since,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def visible_mode(self):
+        """True when the owner chose to see the application open for each detected scan."""
+        return (self.storage / "watch_visible.flag").exists()
+
+    def set_visible_mode(self, visible):
+        flag = self.storage / "watch_visible.flag"
+        self.storage.mkdir(parents=True, exist_ok=True)
+        if visible:
+            flag.write_text("1", encoding="utf-8")
+        else:
+            flag.unlink(missing_ok=True)
 
     def recover(self):
         if (self.storage / "watch.sqlite3").exists():
@@ -284,7 +308,10 @@ def main():
             desktop.setStaleLockTime(0)
             if desktop.tryLock(0):
                 desktop.unlock()
-                subprocess.Popen([_pythonw(), "-m", "dental_model_builder"], cwd=WORKSPACE)
+                command = [_pythonw(), "-m", "dental_model_builder"]
+                if not queue.visible_mode():
+                    command.append("--background")
+                subprocess.Popen(command, cwd=WORKSPACE)
                 last_launch = time.monotonic()
         time.sleep(6)
     lock.unlock()

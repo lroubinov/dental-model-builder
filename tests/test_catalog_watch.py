@@ -176,3 +176,24 @@ def test_anonymous_diagnostics_omit_paths_names_dates_and_raw_failure_text(tmp_p
     exported = json.dumps(report)
     assert private_name not in exported and "20261111" not in exported and ".stl" not in exported
     assert report["models"][0]["issues"] == ["crossing seam"]
+
+
+def test_background_activity_is_reported_and_window_mode_is_remembered(tmp_path):
+    import sqlite3
+    import time as clock
+
+    queue = WatchQueue(tmp_path / "storage")
+    assert not queue.visible_mode()
+    queue.set_visible_mode(True)
+    assert queue.visible_mode()
+    queue.set_visible_mode(False)
+    assert not queue.visible_mode()
+    with queue._connect() as db:
+        db.execute("INSERT INTO jobs(root,path,size,mtime,state) VALUES('r','a.stl',1,1,'running')")
+        db.execute("INSERT INTO jobs(root,path,size,mtime,state) VALUES('r','b.stl',1,2,'running')")
+    start = clock.time() - 1
+    queue.complete(1, "done", "report")
+    queue.complete(2, "pending")
+    rows = queue.activity_since(start)
+    assert [(row["path"], row["state"]) for row in rows] == [("a.stl", "done")]
+    assert queue.activity_since(clock.time() + 5) == []

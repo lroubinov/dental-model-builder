@@ -6522,7 +6522,7 @@ class MainWindow(QMainWindow):
             return
         thickness, accepted = QInputDialog.getDouble(
             self, self._t("Retainer spacer"), self._t("Added thickness (mm) / עובי הנפח המוסף (מ״מ)"),
-            self.settings_store.value("retainer_spacer_mm", 0.3, type=float), 0.05, 1.5, 2)
+            self.settings_store.value("retainer_spacer_mm", 0.3, type=float), 0.1, 1.5, 2, step=0.1)
         if not accepted:
             return
         self.settings_store.setValue("retainer_spacer_mm", thickness)
@@ -8281,6 +8281,10 @@ class MainWindow(QMainWindow):
                 column.addWidget(group)
             column.addStretch(1)
 
+        show_window = QCheckBox(self._t("Open the application window for each detected scan / פתח את חלון התוכנה לכל סריקה שזוהתה"))
+        show_window.setToolTip("כבוי: העיבוד קורה ברקע בלי חלון, ובפתיחה הבאה מוצג דוח. דלוק: התוכנה נפתחת כמו קודם.")
+        show_window.setChecked(self.watch_queue.visible_mode())
+        layout.addWidget(show_window)
         copy_settings = QPushButton(self._t('Use current model settings'))
         copy_settings.setToolTip("מעתיק את הגדרות העיבוד, כולל מצב עומד או שוכב ומידות הרגלית. נתיבי התיקיות נשארים כפי שהוגדרו.")
         def copy_from_workspace():
@@ -8321,6 +8325,7 @@ class MainWindow(QMainWindow):
                 updated = ModelSettings(**values)
                 updated.validate()
                 self.watch_queue.configure(source.text().strip(), updated, export.text().strip())
+                self.watch_queue.set_visible_mode(show_window.isChecked())
                 start_background()
             except Exception as error:
                 QMessageBox.warning(dialog, self._t('Folder watch'), str(error))
@@ -8362,6 +8367,43 @@ class MainWindow(QMainWindow):
                 self.watch_paused = False
         except Exception as error:
             QMessageBox.warning(self, self._t('Folder watch'), str(error))
+
+    def start_background_mode(self):
+        """Folder Watch without a window: process what was detected, then quit when the queue is empty."""
+        self.background_mode = True
+        self._idle_checks = 0
+        self.background_timer = QTimer(self)
+        self.background_timer.timeout.connect(self._background_check)
+        self.background_timer.start(5000)
+
+    def _background_check(self):
+        working = (self.busy or self.batch_thread is not None or self.pending_batch_archives
+                   or self.worker_thread is not None)
+        config = self.watch_queue.configuration()
+        waiting = config is not None and self.watch_queue.pending(config[0], include_running=True)
+        self._idle_checks = 0 if (working or waiting) else self._idle_checks + 1
+        if self._idle_checks >= 3 or config is None:
+            QApplication.instance().quit()
+
+    def _show_background_report(self):
+        """After a normal launch, list what the hidden watcher finished since the window was last opened."""
+        last = self.settings_store.value("watch/report_seen", 0.0, type=float)
+        now = time.time()
+        self.settings_store.setValue("watch/report_seen", now)
+        try:
+            rows = self.watch_queue.activity_since(last) if last else []
+        except Exception:
+            return
+        if not rows:
+            return
+        done = [row for row in rows if row["state"] == "done"]
+        failed = [row for row in rows if row["state"] == "failed"]
+        lines = [f"{self._t('Finished while the application was closed')}: {len(done)}"]
+        if failed:
+            lines.append(f"{self._t('Failed, needs a look')}: {len(failed)}")
+        lines.append("")
+        lines += [("✓ " if row["state"] == "done" else "✗ ") + Path(row["path"]).name for row in rows[-25:]]
+        QMessageBox.information(self, self._t('Folder watch report'), "\n".join(lines))
 
     def _poll_watch_queue(self):
         if self.busy or self.batch_thread is not None or self.watch_paused:
@@ -11052,7 +11094,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, self._t('Export complete'), f"{destination}\n\n{check}")
 
 
-def main(app=None, splash=None) -> None:
+def main(app=None, splash=None, background=False) -> None:
     def progress(text, percent):
         if splash is not None:
             splash.update_status(text, percent)
@@ -11118,10 +11160,14 @@ def main(app=None, splash=None) -> None:
             progress("Building the interface…", 85)
             window = MainWindow()
             progress("Opening the workspace…", 97)
-            if splash is not None:
+            if background:
+                window.start_background_mode()
+            elif splash is not None:
                 splash.finish(window)
             else:
                 window.show()
+            if not background:
+                QTimer.singleShot(1500, window._show_background_report)
             status = app.exec()
         finally:
             sys.excepthook = default_hook

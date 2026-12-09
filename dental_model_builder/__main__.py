@@ -8,12 +8,21 @@ if __name__ == "__main__":
     from .splash import StartupSplash
 
     application = QApplication(sys.argv)
-    splash = StartupSplash(__version__)
-    splash.start()
+    background = "--background" in sys.argv
+    splash = None if background else StartupSplash(__version__)
+    if splash is not None:
+        splash.start()
+
+    class _Quiet:
+        def update_status(self, *_args):
+            pass
+
+    if splash is None:
+        splash = _Quiet()
     splash.update_status("Loading the 3D engine…", 10)
     from . import pipeline  # noqa: F401  (numpy, trimesh and the model builder)
 
     splash.update_status("Loading the interface…", 35)
     from .gui import main
 
-    main(application, splash)
+    main(application, None if background else splash, background=background)
