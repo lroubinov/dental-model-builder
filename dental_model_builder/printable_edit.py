@@ -1777,10 +1777,13 @@ def smooth_patch_offsets(original, selected_faces, movable, strength, brush_radi
     movable = np.searchsorted(local_ids, movable)
     movable_mask = np.zeros(len(local_ids), dtype=bool)
     movable_mask[movable] = True
+    # A lookup table replaces binary searches over every edge of a dense patch.
+    slot = np.full(len(local_ids), -1, dtype=np.int64)
+    slot[movable] = np.arange(len(movable))
     edges = sculpt_edges(local_faces, len(local_points))
     directed = np.vstack((edges, edges[:, ::-1]))
     targets, neighbors = directed[movable_mask[directed[:, 0]]].T
-    indices = np.searchsorted(movable, targets)
+    indices = slot[targets]
     offsets = local_points[neighbors] - local_points[targets]
     strength = float(np.clip(strength, 0.05, 1.0))
     smoothing_length = float(np.clip((0.62 if shrink else 0.28) * brush_radius, 0.18, 3.0 if shrink else 1.4))
@@ -1790,7 +1793,7 @@ def smooth_patch_offsets(original, selected_faces, movable, strength, brush_radi
     diagonal = np.bincount(indices, weights=1 + weights, minlength=len(movable))
     internal = movable_mask[neighbors]
     laplacian = coo_matrix(
-        (-weights[internal], (indices[internal], np.searchsorted(movable, neighbors[internal]))),
+        (-weights[internal], (indices[internal], slot[neighbors[internal]])),
         shape=(len(movable), len(movable)),
     )
     rhs = np.column_stack([
@@ -1945,6 +1948,11 @@ class LiveSmoothBrush:
         if self._vertex_corners is None:
             self._vertex_corners = np.argsort(self.faces.ravel(), kind="stable") // 3
             self._vertex_offsets = np.r_[0, np.cumsum(self.counts)]
+
+    def prepare_collision(self):
+        """Build the collision locator before the first dab so a stroke does not stall at its start."""
+        if self._add_locator is None:
+            self._add_locator = patch_locator(trimesh.Trimesh(self.original, self.faces, process=False))
 
     def prepare_add_clearance(self):
         if self._add_rays_initialized:

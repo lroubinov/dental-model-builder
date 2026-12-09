@@ -117,7 +117,7 @@ QFrame#edit_toolbar QPushButton { min-height: 30px; padding: 0 9px; }
 QScrollArea#edit_tools_scroll { border: none; }
 QToolButton#mesh_tool { min-width: 31px; min-height: 31px; border: 1px solid transparent; border-radius: 3px; }
 QToolButton#mesh_tool:hover { background: #4a5159; border-color: #686f78; }
-QToolButton#mesh_tool:checked { background: #355663; border-color: #7dc3cc; }
+QToolButton#mesh_tool:checked { background: #1f8a96; border: 1px solid #7dd8e2; }
 QFrame#mesh_tool_strip { background: #33383e; }
 QFrame#edit_toolbar QLabel#section { margin-top: 2px; }
 QLabel#workspace_patient { font-weight: 700; font-size: 14px; }
@@ -1668,6 +1668,7 @@ class MainWindow(QMainWindow):
         self.reference_panel_layout.addLayout(reference_tools)
         self.reference_reopen = mesh_tool_button("מודלים נוספים", "arch_pair")
         self.reference_reopen.clicked.connect(self._show_models_panel)
+        self.reference_reopen.setCheckable(True)
         self.tooth_reopen = mesh_tool_button("מיקום שן", "tooth_rotate")
         self.tooth_reopen.clicked.connect(self._show_tooth_panel)
         self.tooth_reopen.hide()
@@ -1778,6 +1779,8 @@ class MainWindow(QMainWindow):
         self.reference_dock.setTitleBarWidget(grip)
         self.reference_dock.setProperty("side_attached", False)
         self.reference_dock.installEventFilter(self)
+        self.reference_dock.visibilityChanged.connect(
+            lambda visible: self.reference_reopen.setChecked(self.reference_dock.isVisible()))
         fresh = not self.settings_store.contains("docks/reference_models_dock/area")
         self._register_dock(self.reference_dock, Qt.DockWidgetArea.RightDockWidgetArea)
         if fresh and self.dockWidgetArea(self.mesh_tools_strip) == Qt.DockWidgetArea.RightDockWidgetArea:
@@ -5302,6 +5305,7 @@ class MainWindow(QMainWindow):
                     self.sculpt_chunks.rebind(self.live_smooth.surface)
             self.plotter.render()
         self.live_smooth.prepare_incidence()
+        self.live_smooth.prepare_collision()
         if self.smooth_mode.currentData() == "add":
             self.live_smooth.prepare_add_clearance()
 

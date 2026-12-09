@@ -13,6 +13,7 @@ COVER = QRectF(84, 534, 484, 70)
 BAR = QRectF(102, 586, 446, 13)
 STATUS_POS = QPointF(102, 566)
 VERSION_POS = QPointF(548, 566)
+SCALE = 0.6  # the artwork is drawn at 60% so the splash is not oversized
 
 
 def _artwork() -> QPixmap:
@@ -41,7 +42,7 @@ class StartupSplash(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.version = version
         self.art = _artwork()
-        self.setFixedSize(self.art.size())
+        self.setFixedSize((self.art.size() * SCALE))
         self.target = 0.0
         self.shown_progress = 0.0
         self.status = "Starting…"
@@ -91,6 +92,7 @@ class StartupSplash(QWidget):
 
     def paint_to(self, painter: QPainter, progress: float, status: str, phase: float = 0.3):
         painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
+        painter.scale(SCALE, SCALE)
         painter.drawPixmap(0, 0, self.art)
         painter.setPen(QColor("#d4d8f2"))
         painter.setFont(QFont("Segoe UI", 15))
