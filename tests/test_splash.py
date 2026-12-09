@@ -2,7 +2,13 @@ from PySide6.QtWidgets import QApplication
 
 
 def test_splash_draws_status_and_progress():
-    app = QApplication.instance() or QApplication([])
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    if not isinstance(app, QApplication):
+        import pytest
+
+        pytest.skip("another test already created a non-widget application")
     from dental_model_builder.splash import StartupSplash
 
     splash = StartupSplash("9.9.9")

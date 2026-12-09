@@ -1618,7 +1618,7 @@ class SmoothCollisionError(ModelBuildError):
         self.vertices = vertices
 
 
-def validate_added_volume(original, candidate, marked):
+def validate_added_volume(original, candidate, marked, *, fast=False):
     """Retain the full stroke except at vertices involved in a collision."""
     base = np.asarray(original.vertices)
     points = candidate.vertices.copy()
@@ -1633,8 +1633,8 @@ def validate_added_volume(original, candidate, marked):
             if not len(local) or step == 11:
                 raise
             reduced.update(local.tolist())
-            if step < 5:
-                points[local] = base[local] + 0.55 * (points[local] - base[local])
+            if step < (1 if fast else 5):  # fast: halve once, then hold colliding vertices still
+                points[local] = base[local] + (0.5 if fast else 0.55) * (points[local] - base[local])
             else:
                 points[local] = base[local]
             moved = np.any(np.abs(points - base) > 1e-7, axis=1)
@@ -2082,7 +2082,7 @@ class LiveSmoothBrush:
         changed = np.any(proposed != original.vertices, axis=1)
         candidate = trimesh.Trimesh(proposed, original.faces, process=False)
         try:
-            safe, _ = validate_added_volume(original, candidate, changed[original.faces].any(axis=1))
+            safe, _ = validate_added_volume(original, candidate, changed[original.faces].any(axis=1), fast=True)
         except SmoothCollisionError:
             return points[movable]
         return np.asarray(safe.vertices)[local]
