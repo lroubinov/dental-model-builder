@@ -28,3 +28,18 @@ def test_engraving_failure_and_missing_source_are_still_recorded(tmp_path):
     folder = save_failure_case(item, tmp_path, root=tmp_path / "cases")
     report = json.loads((folder / "report.json").read_text(encoding="utf-8"))
     assert report["source_scan"]["copied"] is False and "engraving" in report["failure"]
+
+
+def test_manual_failures_follow_the_user_option(tmp_path):
+    from dental_model_builder import failure_cases
+
+    scan = tmp_path / "scan.stl"
+    scan.write_bytes(b"solid x")
+    try:
+        failure_cases.set_auto_save(False)
+        assert failure_cases.save_manual_failure(scan, "boom", root=tmp_path / "cases") is None
+        failure_cases.set_auto_save(True)
+        folder = failure_cases.save_manual_failure(scan, "boom", where="Build failed after: Trimming", root=tmp_path / "cases")
+        assert folder is not None and "boom" in (folder / "report.txt").read_text(encoding="utf-8")
+    finally:
+        failure_cases.set_auto_save(True)

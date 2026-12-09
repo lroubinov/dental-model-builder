@@ -18,6 +18,24 @@ from . import __version__
 
 LOGGER = logging.getLogger(__name__)
 ENGRAVING_FAILURE = "Name engraving could not be applied safely."
+AUTO_SAVE = True  # the user can switch saving off in the Settings menu
+
+
+def set_auto_save(enabled):
+    global AUTO_SAVE
+    AUTO_SAVE = bool(enabled)
+
+
+def save_manual_failure(source, error, *, where="", settings=None, root=None):
+    """Keep a failure from a single manual build, load or edit (outside Batch). Never raises."""
+    if not AUTO_SAVE or not source or not error:
+        return None
+    from types import SimpleNamespace
+
+    item = SimpleNamespace(source=str(source), error=str(error), notes=[where] if where else [], steps=[], diagnostics=[],
+                           failure_preview=None, artifact=None, failure_points=[], failure_location_reason=None,
+                           model_type=None, elapsed_seconds=None, catalog_error=None)
+    return save_failure_case(item, None, settings, root=root)
 
 
 def failure_cases_folder(*, create=True):

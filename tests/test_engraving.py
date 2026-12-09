@@ -462,3 +462,49 @@ def test_hollow_engraving_reports_wall_and_accepts_thick_wall(monkeypatch):
     else:
         raise AssertionError("a 0.4 mm wall must be refused")
     assert app is not None
+
+
+def _hollow_box(wall):
+    """A box with a cavity that is open from below, like a Hollow model."""
+    from manifold3d import Manifold
+
+    outer = Manifold.cube([30, 30, 30], center=True)
+    inner = Manifold.cube([30 - 2 * wall, 30 - 2 * wall, 40], center=True).translate([0, 0, 15 - wall - 20])
+    mesh = (outer - inner).to_mesh64()
+    model = trimesh.Trimesh(mesh.vert_properties[:, :3], mesh.tri_verts).subdivide().subdivide().subdivide()
+    model.metadata["model_type"] = "Hollow"
+    return model
+
+
+def test_thin_hollow_wall_is_thickened_locally_behind_the_letters(monkeypatch):
+    from PySide6.QtGui import QGuiApplication
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QGuiApplication.instance() or QGuiApplication([])
+    model = _hollow_box(0.4)
+    placement = ([15, 0, 0], [1, 0, 0], [0, 0, 1])
+    result = engrave_name(model, "A", text_height=3., depth=0.3, manual_placement=placement, freehand=True, hollow=True)
+    assert result.is_volume and result.body_count == 1
+    assert result.metadata["engraving_has_backing"] and result.metadata["engraved_name"]
+    assert np.allclose(result.bounds, model.bounds, atol=1e-4)
+    assert app is not None
+
+
+def test_raised_letters_stand_above_the_surface(monkeypatch):
+    from PySide6.QtGui import QGuiApplication
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QGuiApplication.instance() or QGuiApplication([])
+    model = trimesh.creation.box([30, 30, 30]).subdivide().subdivide().subdivide()
+    placement = ([15, 0, 0], [1, 0, 0], [0, 0, 1])
+    result = engrave_name(model, "A", text_height=6., depth=0.4, manual_placement=placement, freehand=True, raised=True)
+    assert result.is_volume and result.body_count == 1 and result.volume > model.volume
+    assert result.metadata["engraved_raised"] is True
+    assert 0.3 < result.bounds[1][0] - model.bounds[1][0] <= 0.5
+    try:
+        engrave_name(model, "A", text_height=6., depth=0.4, raised=True)
+    except ValueError as error:
+        assert "picked position" in str(error)
+    else:
+        raise AssertionError("raised letters need a picked position")
+    assert app is not None

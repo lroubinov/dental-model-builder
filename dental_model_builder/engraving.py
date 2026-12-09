@@ -15,7 +15,7 @@ def engraving_geometry(mesh):
         key: np.asarray(value).tolist()
         for key in ("engraving_wall", "engraving_cut_height", "engraving_rear_rotation",
                     "engraving_molar_targets", "engraving_gingival_heights", "engraving_tooth_columns", "engraved_name",
-                    "engraved_height_mm", "engraving_has_backing", "color_crown_cells", "color_restored_crown_points",
+                    "engraved_height_mm", "engraved_raised", "engraving_has_backing", "color_crown_cells", "color_restored_crown_points",
                     "hollow_effective_wall_thickness_mm",
                     "attached_crowns", "crown_overlaps",
                     "standing_print_options", "standing_foot_area_mm2", "standing_center_clearance_mm")
@@ -502,7 +502,26 @@ def _manual_support_error(surface, points, normal, depth):
     return None
 
 
-def freehand_cutter(mesh, text, font, height, depth, placement, *, locator=None, complete=False, hollow=False):
+def _shell_between(faces, top, bottom):
+    """A closed solid from a patch of faces, with `top` and `bottom` the two copies of its vertices."""
+    n = len(top)
+    edges = trimesh.geometry.faces_to_edges(faces)
+    boundary = edges[trimesh.grouping.group_rows(np.sort(edges, axis=1), require_count=1)]
+    a, b = boundary.T
+    shell = np.vstack((faces, faces[:, ::-1] + n, np.c_[b, a, a+n], np.c_[b, a+n, b+n]))
+    solid = trimesh.Trimesh(np.vstack((top, bottom)), shell, process=False)
+    solid.remove_unreferenced_vertices()
+    return solid
+
+
+def freehand_cutter(mesh, text, font, height, depth, placement, *, locator=None, complete=False, hollow=False,
+                    raised=False, allow_backing=False):
+    """The tool for lettering at a picked point.
+
+    Engraving returns a groove cutter. With `allow_backing`, a thin Hollow wall is thickened locally: the pad is
+    returned in `cutter.metadata["freehand_backing"]`. With `raised` the tool is a solid that stands `depth` mm
+    above the surface (to be added to the model) and is embedded 0.25 mm into it.
+    """
     from .printable_edit import patch_locator
 
     if locator is None:
@@ -515,6 +534,9 @@ def freehand_cutter(mesh, text, font, height, depth, placement, *, locator=None,
     faces = faces[contact[faces].all(axis=1)]
     if not len(faces):
         raise ValueError("The text does not overlap the picked surface.")
+    if raised:
+        solid = _shell_between(faces, points + depth * normal, points - 0.25 * normal)
+        return solid
     # Offset along parallel rays to keep the glyph outlines aligned. On a
     # sloped facet the ray travels farther to reach the requested normal depth.
     n = len(points)
@@ -526,13 +548,14 @@ def freehand_cutter(mesh, text, font, height, depth, placement, *, locator=None,
     top = local[:, 2].max() + 1.5
     cap = points + (top - (points - origin) @ normal)[:, None] * normal
     vertices = np.vstack((cap, points - travel[:, None] * normal))
+    needs_backing = False
     if hollow or mesh.metadata.get("model_type") == "Hollow":
         from vtkmodules.vtkCommonCore import reference
         t, sub, cell = reference(0.), reference(0), reference(0)
         hit, param = [0.] * 3, [0.] * 3
         # The flat common floor can run deeper than the wall on curved or stepped surfaces. Where the
-        # cavity is closer than the floor, make the groove shallower there (keeping the requested depth and a
-        # 0.4 mm skin) and only refuse when the wall cannot hold the requested depth at all.
+        # cavity is closer than the floor, make the groove shallower there (keeping a 0.4 mm skin) and only
+        # refuse, or thicken the wall locally, when the wall cannot hold the requested depth at all.
         for i in np.unique(faces):
             start = points[i] - 0.01 * normal
             if not locator.IntersectWithLine(start, vertices[n+i] - 0.20 * normal, 1e-7, t, hit, param, sub, cell):
@@ -544,20 +567,58 @@ def freehand_cutter(mesh, text, font, height, depth, placement, *, locator=None,
                     continue
                 wall = float(np.linalg.norm(np.asarray(hit) - points[i]))
             needed = depth / max(cosine[i], 0.45) + 0.2
-            if complete or wall - 0.4 < needed:
+            if wall - 0.4 < needed:
                 if complete:
                     return None
+                if allow_backing:
+                    needs_backing = True
+                    continue
                 raise ValueError(
                     "The engraving floor would enter the Hollow cavity: the wall under the text is "
                     f"{wall:.2f} mm but {needed + 0.4:.2f} mm is needed. Move the text or reduce depth.")
             vertices[n+i] = points[i] - (wall - 0.4) * normal
-    edges = trimesh.geometry.faces_to_edges(faces)
-    boundary = edges[trimesh.grouping.group_rows(np.sort(edges, axis=1), require_count=1)]
-    a, b = boundary.T
-    shell = np.vstack((faces, faces[:, ::-1] + n, np.c_[b, a, a+n], np.c_[b, a+n, b+n]))
-    cutter = trimesh.Trimesh(vertices, shell, process=False)
-    cutter.remove_unreferenced_vertices()
-    return cutter
+    if needs_backing:
+        # Follow the surface at a constant depth instead of a common flat floor, then fill the wall behind it.
+        contour = depth / np.maximum(cosine, 0.45)
+        vertices = np.vstack((cap, points - contour[:, None] * normal))
+        cutter = _shell_between(faces, vertices[:n], vertices[n:])
+        cutter.metadata["freehand_backing"] = _backing_pad(locator, text, font, height, placement,
+                                                           float(contour[np.unique(faces)].max()) + 0.65)
+        return cutter
+    return _shell_between(faces, vertices[:n], vertices[n:])
+
+
+def _backing_pad(locator, text, font, height, placement, thickness):
+    """A slab under and around the lettering that fills the thin wall, `thickness` mm deep."""
+    from scipy import ndimage
+
+    flat = _freehand_label(text, font)
+    low, high = flat.vertices[:, :2].min(axis=0), flat.vertices[:, :2].max(axis=0)
+    margin = 1.2 / height
+    step = 0.3 / height
+    xs = np.arange(low[0] - margin, high[0] + margin + step, step)
+    ys = np.arange(low[1] - margin, high[1] + margin + step, step)
+    grid = np.array([[x, y, 0.] for y in ys for x in xs])
+    width, rows = len(xs), len(ys)
+    index = np.arange(width * rows).reshape(rows, width)
+    plate = trimesh.Trimesh(grid, np.vstack((
+        np.c_[index[:-1, :-1].ravel(), index[:-1, 1:].ravel(), index[1:, 1:].ravel()],
+        np.c_[index[:-1, :-1].ravel(), index[1:, 1:].ravel(), index[1:, :-1].ravel()],
+    )), process=False)
+    points, faces, contact, _, normal = _project_freehand(locator, text, font, height, placement, label=plate)
+    ok = contact.reshape(rows, width)
+    cells = ok[:-1, :-1] & ok[:-1, 1:] & ok[1:, :-1] & ok[1:, 1:]
+    cells = ndimage.binary_opening(cells, structure=np.ones((3, 3)))
+    labels, count = ndimage.label(cells)
+    if not count:
+        raise ValueError("The text does not overlap the picked surface.")
+    cells = labels == (1 + int(np.argmax(ndimage.sum(cells, labels, range(1, count + 1)))))
+    quad = index[:-1, :-1][cells]
+    pad_faces = np.vstack((np.c_[quad, quad + 1, quad + width + 1], np.c_[quad, quad + width + 1, quad + width]))
+    pad = _shell_between(pad_faces, points - 0.02 * normal, points - thickness * normal)
+    if not pad.is_volume:
+        raise ValueError("The wall behind the text is too thin and uneven here. Move the text to a thicker area.")
+    return pad
 
 
 @lru_cache(maxsize=8)
@@ -569,12 +630,13 @@ def _freehand_label(text, font):
     return lettering_preview(flat, points).subdivide().subdivide()
 
 
-def _project_freehand(locator, text, font, height, placement):
+def _project_freehand(locator, text, font, height, placement, label=None):
     """Drape glyph samples onto the outward-facing sheet near the picked point."""
     from vtkmodules.vtkCommonCore import reference
     from vtkmodules.util.numpy_support import vtk_to_numpy
 
-    label = _freehand_label(text, font)
+    if label is None:
+        label = _freehand_label(text, font)
     origin, basis = _manual_frame(placement)
     normal = basis[2]
     points = label.vertices * height @ basis + origin
@@ -1061,8 +1123,10 @@ def _separate_touching_edges(solid, mesh):
 def engrave_name(mesh, text, *, cut_height=None, rear_rotation=None, hollow=False,
                  text_height=None, depth=0.30, font="Arial", forward_mm=6.0, gum_gap_mm=0.15,
                  autofit=True, wall_side="both", manual_placement=None, auto_molar=True, protected_surface=None,
-                 progress=None, freehand=False, prepared_plan=None):
-    options = dict(cut_height=cut_height, rear_rotation=rear_rotation, hollow=hollow,
+                 progress=None, freehand=False, prepared_plan=None, raised=False):
+    if raised and (manual_placement is None or not freehand):
+        raise ValueError("Raised letters need a picked position. Use Pick engraving spot and click the surface.")
+    options = dict(raised=raised, cut_height=cut_height, rear_rotation=rear_rotation, hollow=hollow,
                    text_height=text_height, depth=depth, font=font, forward_mm=forward_mm,
                    autofit=autofit, wall_side=wall_side, manual_placement=manual_placement,
                    auto_molar=auto_molar, protected_surface=protected_surface, progress=progress, freehand=freehand, prepared_plan=prepared_plan)
@@ -1083,7 +1147,7 @@ def engrave_name(mesh, text, *, cut_height=None, rear_rotation=None, hollow=Fals
 
 def _engrave_at_gap(mesh, text, *, cut_height, rear_rotation, hollow, text_height, depth, font,
                     forward_mm, gum_gap_mm, autofit, wall_side, manual_placement, auto_molar,
-                    protected_surface, progress, freehand=False, prepared_plan=None):
+                    protected_surface, progress, freehand=False, prepared_plan=None, raised=False):
     from manifold3d import Manifold, OpType
 
     from .catalog import validate_final_mesh
@@ -1097,7 +1161,9 @@ def _engrave_at_gap(mesh, text, *, cut_height, rear_rotation, hollow, text_heigh
     elif freehand and manual_placement is not None:
         validate_engraving_depth(mesh, depth)
         height = text_height if text_height is not None else 1.8
-        cutters = [(freehand_cutter(mesh, text, font, height, depth, manual_placement, hollow=hollow), None)]
+        tool = freehand_cutter(mesh, text, font, height, depth, manual_placement, hollow=hollow,
+                               raised=raised, allow_backing=True)
+        cutters = [(tool, tool.metadata.pop("freehand_backing", None))]
         columns = np.asarray(mesh.metadata.get("engraving_tooth_columns", []))
         if len(columns) and hits_tooth_columns(cutters[0][0], columns):
             raise ValueError("The lettering is too close to a recognized tooth. Move it toward the base.")
@@ -1134,23 +1200,29 @@ def _engrave_at_gap(mesh, text, *, cut_height, rear_rotation, hollow, text_heigh
             if backing is not None:
                 result = result + as_manifold(backing)
                 volume = result.volume()
-            engraved = result - tool
-            engraved_volume = engraved.volume()
-            if engraved.is_empty() or volume - engraved_volume < 0.025:
-                raise ValueError("The lettering did not cut into the selected surface.")
+            if raised:
+                engraved = result + tool
+                engraved_volume = engraved.volume()
+                if engraved.is_empty() or engraved_volume - volume < 0.025:
+                    raise ValueError("The raised lettering did not attach to the selected surface.")
+            else:
+                engraved = result - tool
+                engraved_volume = engraved.volume()
+                if engraved.is_empty() or volume - engraved_volume < 0.025:
+                    raise ValueError("The lettering did not cut into the selected surface.")
             result, volume = engraved, engraved_volume
         raw = result.to_mesh64()
     if progress is not None:
         progress("validating the result")
     # Validate at binary STL precision without serializing and reloading the triangles.
     output = trimesh.Trimesh(raw.vert_properties[:, :3].astype(np.float32), raw.tri_verts)
-    if output.is_volume and output.body_count > 1 and mesh.is_volume and mesh.body_count == 1:
+    if output.body_count > 1 and mesh.is_volume and mesh.body_count == 1:
         pieces = sorted(result.decompose(), key=lambda p: p.volume(), reverse=True)
         def engraving_speck(piece):
             lo, hi = np.reshape(piece.bounding_box(), (2, 3))
-            return (0 < piece.volume() < 1e-4 and np.linalg.norm(hi - lo) < 0.15
-                    and any(np.all(lo >= tool.bounds[0] - 0.15) and np.all(hi <= tool.bounds[1] + 0.15)
-                            for tool, _ in cutters))
+            return (abs(piece.volume()) < 1e-4 and np.linalg.norm(hi - lo) < 0.5
+                    and (any(backing is not None for _, backing in cutters) or any(np.all(lo >= tool.bounds[0] - 0.15) and np.all(hi <= tool.bounds[1] + 0.15)
+                            for tool in [cutter for cutter, _ in cutters] + [pad for _, pad in cutters if pad is not None])))
         if len(pieces) > 1 and all(engraving_speck(piece) for piece in pieces[1:]):
             result = pieces[0]
             raw = result.to_mesh64()
@@ -1187,11 +1259,19 @@ def _engrave_at_gap(mesh, text, *, cut_height, rear_rotation, hollow, text_heigh
             f"{(before_counts == 1).sum()} open edges and {(before_counts > 2).sum()} shared by more than two faces."
         )
     checked = validate_final_mesh(output, "Hollow" if hollow else None)
-    if not np.allclose(checked.bounds, mesh.bounds, rtol=0, atol=2e-5):
+    if raised:
+        grown = np.r_[mesh.bounds[0] - checked.bounds[0], checked.bounds[1] - mesh.bounds[1]]
+        if grown.min() < -2e-5 or grown.max() > depth + 0.1:
+            raise ValueError("The raised lettering changed the overall model bounds more than its height.")
+    elif not np.allclose(checked.bounds, mesh.bounds, rtol=0, atol=2e-5):
         raise ValueError("The lettering changed the overall model bounds.")
     top = max(cutter.bounds[1, 2] for cutter, _ in cutters)
     above = np.asarray(mesh.vertices)[mesh.vertices[:, 2] > top + 0.05]
-    if len(above):
+    for _, backing in cutters:
+        if backing is not None and len(above):
+            low, high = backing.bounds[0] - 0.1, backing.bounds[1] + 0.1
+            above = above[~np.all((above >= low) & (above <= high), axis=1)]
+    if len(above) and not raised:
         verify_protected_surface(above, checked)
     if protected_surface is not None and len(protected_surface):
         verify_protected_surface(protected_surface, checked)
@@ -1199,6 +1279,7 @@ def _engrave_at_gap(mesh, text, *, cut_height, rear_rotation, hollow, text_heigh
     checked.metadata.pop("hollow_face_counts", None)
     checked.metadata["engraved_name"] = True
     checked.metadata["engraved_height_mm"] = float(height)
+    checked.metadata["engraved_raised"] = bool(raised)
     if any(backing is not None for _, backing in cutters):
         checked.metadata["engraving_has_backing"] = True
     return checked

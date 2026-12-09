@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QBoxLayout,
+    QToolBar,
     QSizePolicy,
     QSlider,
     QSpinBox,
@@ -78,7 +79,7 @@ from .batch import (
     stage_engraving_draft,
 )
 from .brush import brush_patch, lasso_surface_locator, triangle_neighbors, visible_face_ids
-from . import mesh_formats
+from . import failure_cases, mesh_formats
 from .catalog import Catalog, copy_legacy_catalog, data_root, filter_models, legacy_data_root, repair_isolated_stl_edge, scan_details, validate_final_stl
 from .diagnostics import format_recognition_triangles, recognition_triangle_count, recognition_triangle_counts
 from .engraving import (engrave_name, engraving_geometry, freehand_preview, hits_tooth_columns,
@@ -935,6 +936,11 @@ class MainWindow(QMainWindow):
         settings_menu = self.menuBar().addMenu("Settings")
         settings_menu.addAction("Language…", self._choose_ui_language)
         settings_menu.addAction(self._t("Batch report retention / שמירת דוחות Batch"), self._choose_batch_report_retention)
+        self.save_failures_action = settings_menu.addAction("Save failed models for diagnosis / שמירת תקלות לתיעוד")
+        self.save_failures_action.setCheckable(True)
+        self.save_failures_action.setChecked(self.settings_store.value("save_failure_cases", True, type=bool))
+        failure_cases.set_auto_save(self.save_failures_action.isChecked())
+        self.save_failures_action.toggled.connect(self._set_save_failures)
         settings_menu.addAction("Open failure cases folder / תיקיית מקרי כשל", self._open_failure_cases_folder)
         self.gray_theme_action = view_menu.addAction("Gray workspace / ערכת צבעים אפורה")
         background = settings_menu.addAction("Viewport background / צבע רקע לתצוגה")
@@ -1042,6 +1048,10 @@ class MainWindow(QMainWindow):
         self.engraving_depth.setSingleStep(0.05)
         self.engraving_depth.setSuffix(" mm")
         self.engraving_depth.setToolTip("עומק החריטה במ״מ. בהחלה נבדק אם יש מספיק חומר במיקום שנבחר.")
+        self.engraving_raised = QCheckBox("Raised letters / אותיות מוגבהות")
+        self.engraving_raised.setToolTip(
+            "האותיות בולטות מעל המשטח בגובה שנקבע בשדה העומק, במקום להיחרט פנימה. "
+            "דורש בחירת מקום עם Pick engraving spot. מתאים כשהדופן דקה מדי לחריטה.")
         self.engraving_font = QFontComboBox()
         self.engraving_font.setCurrentFont(QFont("Arial"))
         self.engraving_forward = ScrollSafeDoubleSpinBox()
@@ -1250,6 +1260,7 @@ class MainWindow(QMainWindow):
         engraving_form.addRow("Sides / צדדים", self.engraving_side)
         engraving_form.addRow(self.engraving_autofit)
         engraving_form.addRow("Depth / עומק", self.engraving_depth)
+        engraving_form.addRow(self.engraving_raised)
         engraving_form.addRow("Font / גופן", self.engraving_font)
         rotation_x_row = QWidget()
         rotation_x_layout = QHBoxLayout(rotation_x_row)
@@ -1503,7 +1514,15 @@ class MainWindow(QMainWindow):
         file_row.addWidget(self.unsaved_label)
         workspace_info.addLayout(file_row)
         self.patient_label.hide()
-        preview_layout.addWidget(workspace_header)
+        workspace_header.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._header_bar = QToolBar("header", self)
+        self._header_bar.setObjectName("workspace_header_bar")
+        self._header_bar.setMovable(False)
+        self._header_bar.setFloatable(False)
+        self._header_bar.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
+        self._header_bar.setStyleSheet("QToolBar { border: 0; padding: 0; margin: 0; spacing: 0; }")
+        self._header_bar.addWidget(workspace_header)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self._header_bar)
         edit_toolbar = QFrame()
         edit_toolbar.setObjectName("mesh_tool_strip")
         tools_layout = QVBoxLayout(edit_toolbar)
@@ -1745,18 +1764,17 @@ class MainWindow(QMainWindow):
         tools_action.toggled.connect(self._schedule_side_panels)
         self.reference_dock = QDockWidget(self._t('Model Browser'), self)
         self.reference_dock.setObjectName("reference_models_dock")
-        self.reference_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
         self.reference_dock.setWidget(self.reference_panel)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.reference_dock)
-        handle = FloatingPanelHandle(self.reference_dock)
-        handle.add_collapse_button(self._hide_models_panel)
-        self.reference_dock.setTitleBarWidget(handle)
         self._models_panel_collapsed = False
-        self.reference_dock.setFloating(True)
-        self.reference_dock.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
-        self.reference_dock.setFixedWidth(334)
-        self.reference_dock.setProperty("side_attached", True)
+        self.reference_dock.setMinimumWidth(300)
+        self.reference_dock.setProperty("side_attached", False)
         self.reference_dock.installEventFilter(self)
+        fresh = not self.settings_store.contains("docks/reference_models_dock/area")
+        self._register_dock(self.reference_dock, Qt.DockWidgetArea.RightDockWidgetArea)
+        if fresh and self.dockWidgetArea(self.mesh_tools_strip) == Qt.DockWidgetArea.RightDockWidgetArea:
+            # Tools stay in their own narrow column at the far right, with the Model Browser beside them.
+            self.splitDockWidget(self.reference_dock, self.mesh_tools_strip, Qt.Orientation.Horizontal)
+            self.resizeDocks([self.mesh_tools_strip], [46], Qt.Orientation.Horizontal)
         self.reference_panel.setStyleSheet("""
             QWidget#referenceRows { background-color: #272b30; }
             QFrame#modelLayer { background-color: #30353b; border-radius: 5px; }
@@ -1775,6 +1793,18 @@ class MainWindow(QMainWindow):
 
     def _t(self, text):
         return localized_label(text, self.ui_language)
+
+    def _set_save_failures(self, enabled):
+        failure_cases.set_auto_save(enabled)
+        self.settings_store.setValue("save_failure_cases", bool(enabled))
+
+    def _keep_manual_failure(self, error, where):
+        """Save a failure from a single manual build, load or edit to the failure-cases folder."""
+        if self.batch_thread is not None or self.source_path is None:
+            return
+        folder = failure_cases.save_manual_failure(self.source_path, error, where=where)
+        if folder is not None:
+            self.statusBar().showMessage(self._t("The failure was saved for diagnosis.") + f" {folder.name}", 8000)
 
     @Slot()
     def _open_failure_cases_folder(self):
@@ -1835,8 +1865,6 @@ class MainWindow(QMainWindow):
             if widget.text() in (source, localized_label(source, "he")):
                 widget.setText(self._t(source))
         self.reference_dock.setWindowTitle(self._t("Model Browser"))
-        self.reference_dock.titleBarWidget().setText("⠿  " + self.reference_dock.windowTitle())
-        self.reference_dock.titleBarWidget().collapse.setToolTip(self._t("Collapse to toolbar"))
         self._set_busy(self.busy)
         self._refresh_tooth_placement_hint()
         self._refresh_reference_panel()
@@ -2168,6 +2196,7 @@ class MainWindow(QMainWindow):
         self.settings_store.remove("docks")
         for dock, area in ((self._settings_dock, Qt.DockWidgetArea.LeftDockWidgetArea),
                            (self.mesh_tools_strip, Qt.DockWidgetArea.RightDockWidgetArea),
+                           (self.reference_dock, Qt.DockWidgetArea.RightDockWidgetArea),
                            (getattr(self, "_selection_dock", None), Qt.DockWidgetArea.RightDockWidgetArea)):
             if dock is None:
                 continue
@@ -2249,10 +2278,11 @@ class MainWindow(QMainWindow):
                    max(available.top(), min(y, available.bottom() - frame.height())))
 
     def _restore_panel_when_shown(self, watched, event):
-        if event.type() == QEvent.Type.Show and watched.objectName() in {
-                "reference_models_dock", "tooth_placement_dock"} and not watched.property("position_restored"):
-            watched.setProperty("position_restored", True)
-            QTimer.singleShot(0, watched, lambda panel=watched: self._restore_panel_position(panel))
+        if event.type() == QEvent.Type.Close and watched is getattr(self, "reference_dock", None):
+            self._models_panel_collapsed = True  # the user closed it; the toolbar button brings it back
+        elif (event.type() == QEvent.Type.Close and watched is getattr(self, "_tooth_placement_dock", None)
+              and self._tooth_editor is not None):
+            self.tooth_reopen.show()
 
     def _viewport_edge(self):
         viewport = self.plotter.interactor
@@ -3948,6 +3978,7 @@ class MainWindow(QMainWindow):
         saved_letter_height = self.settings_store.value("engraving_height", 1.80, type=float)
         self.engraving_height.setValue(saved_letter_height if saved_letter_height >= 1.05 else 1.80)
         self.engraving_depth.setValue(self.settings_store.value("engraving_depth", 0.30, type=float))
+        self.engraving_raised.setChecked(self.settings_store.value("engraving_raised", False, type=bool))
         self.engraving_font.setCurrentFont(QFont(self.settings_store.value("engraving_font", "Arial", type=str)))
         self.engraving_forward.setValue(self.settings_store.value("engraving_forward_mm", 6.0, type=float))
         self.engraving_auto_molar.setChecked(self.settings_store.value("engraving_auto_molar", True, type=bool))
@@ -4031,6 +4062,7 @@ class MainWindow(QMainWindow):
         self.settings_store.setValue("engrave_patient_name", self.engrave_patient_name.isChecked())
         self.settings_store.setValue("engraving_height", self.engraving_height.value())
         self.settings_store.setValue("engraving_depth", self.engraving_depth.value())
+        self.settings_store.setValue("engraving_raised", self.engraving_raised.isChecked())
         self.settings_store.setValue("engraving_font", self.engraving_font.currentFont().family())
         self.settings_store.setValue("engraving_forward_mm", self.engraving_forward.value())
         self.settings_store.setValue("engraving_auto_molar", self.engraving_auto_molar.isChecked())
@@ -4062,8 +4094,11 @@ class MainWindow(QMainWindow):
         self.settings_store.setValue("allow_thinner_wall", self.allow_thinner_wall.isChecked())
         self.settings_store.setValue("show_process_preview", self.show_process_preview.isChecked())
         self.settings_store.setValue("mesh_tools_visible", not self.mesh_tools_strip.isHidden())
-        for dock in getattr(self, "_registered_docks", []):
-            self._save_dock(dock)
+        for dock in list(getattr(self, "_registered_docks", [])):
+            try:
+                self._save_dock(dock)
+            except RuntimeError:  # the panel was already deleted
+                pass
         self.watch_timer.stop()
         self.report_retention_timer.stop()
         self.engraving_preview_timer.stop()
@@ -5940,7 +5975,11 @@ class MainWindow(QMainWindow):
                 self._selection_buttons[key] = button
             column.addStretch(1)
             dock.setWidget(body)
+            fresh = not self.settings_store.contains("docks/selection_actions_dock/area")
             self._register_dock(dock, Qt.DockWidgetArea.RightDockWidgetArea)
+            if fresh and self.dockWidgetArea(self.mesh_tools_strip) == Qt.DockWidgetArea.RightDockWidgetArea:
+                self.splitDockWidget(self.mesh_tools_strip, dock, Qt.Orientation.Vertical)
+                self.resizeDocks([self.mesh_tools_strip, dock], [600, 150], Qt.Orientation.Vertical)
             self._selection_dock = dock
         if has_selection:
             count = int(np.count_nonzero(self.pending_face_mask)) if self.pending_face_mask is not None else 0
@@ -6805,6 +6844,7 @@ class MainWindow(QMainWindow):
             self._restore_smooth_display()
             self.plotter.render()
         self._record_printable_edit(error)
+        self._keep_manual_failure(error, "Printable edit failed")
         self._set_busy(False)
         self.stage_combo.setEnabled(True)
         if preview:
@@ -8678,6 +8718,7 @@ class MainWindow(QMainWindow):
             self.build_after_source_load = False
             self._choose_stage("Last completed cut" if self.failed_cut_mesh is not None else "Printable model")
         self._set_busy(False)
+        self._keep_manual_failure(error, "Opening the scan failed")
         self.progress_text.setText(self._t('Load failed'))
         self.statusBar().showMessage(self._t('Could not open scan'))
         self.pending_source_path = None
@@ -9263,6 +9304,7 @@ class MainWindow(QMainWindow):
                     self._add_stage_item(name)
             self._choose_stage("Printable model")
         self.progress_text.setText(self._t('Build failed'))
+        self._keep_manual_failure(error, f"Build failed after: {last_step}")
         self.statusBar().showMessage(self._t('Could not create model'))
         if "No single horizontal cut" in error:
             error = (
@@ -9599,24 +9641,14 @@ class MainWindow(QMainWindow):
         dock = QDockWidget(title, self)
         dock.setObjectName("tooth_placement_dock")
         dock.installEventFilter(self)
-        dock.setAllowedAreas(Qt.DockWidgetArea.RightDockWidgetArea)
-        handle = FloatingPanelHandle(dock)
-        dock.setTitleBarWidget(handle)
-        dock.setProperty("side_attached", True)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
-        dock.setFloating(True)
-        dock.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+        dock.setProperty("side_attached", False)
+        self._register_dock(dock, Qt.DockWidgetArea.RightDockWidgetArea)
         dialog = QDialog(dock)
         dialog.setWindowFlags(Qt.WindowType.Widget)
         dock.setWidget(dialog)
         self._tooth_placement_dock = dock
         self._tooth_editor = dialog
         form = QFormLayout(dialog)
-        def collapse_to_toolbar():
-            dock.hide()
-            self.tooth_reopen.show()
-            self._schedule_side_panels()
-        handle.add_collapse_button(collapse_to_toolbar)
         mode = QComboBox()
         for option in ("All", "Move", "Rotate", "Scale", "Hidden"):
             mode.addItem(self._t(option), option)
@@ -9768,6 +9800,10 @@ class MainWindow(QMainWindow):
             self.engraving_preview_status.setText(str(error))
             self.engraving_preview_status.show()
             return
+        if self.engraving_raised.isChecked() and self.manual_engraving_placement is None:
+            self.engraving_preview_status.setText("אותיות מוגבהות דורשות בחירת מקום: לחץ Pick engraving spot ובחר נקודה על המודל.")
+            self.engraving_preview_status.show()
+            return
         if self.live_engraving.isChecked() and self.manual_engraving_placement is None:
             options["depth"] = self.engraving_depth.value()
             cache = self._engraving_plan_cache
@@ -9779,6 +9815,7 @@ class MainWindow(QMainWindow):
             options["prepared_plan"] = cache[2]
         self._start_printable_edit(None, smooth=False, engraving=(base, {
             **options, "depth": self.engraving_depth.value(), "freehand": self.manual_engraving_placement is not None,
+            "raised": self.engraving_raised.isChecked(),
         }))
 
     @Slot()

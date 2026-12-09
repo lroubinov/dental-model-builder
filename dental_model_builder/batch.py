@@ -613,9 +613,10 @@ def prepare_batch(sources, destination, settings: ModelSettings, progress, cance
 
 def _keep_failure_case(result, item, settings):
     """Copy a failed model into the local failure-cases folder (failures only) and note where it went."""
+    from . import failure_cases
     from .failure_cases import failure_reason, save_failure_case
 
-    if failure_reason(item) is None or any(line.startswith("Saved for diagnosis:") for line in item.diagnostics):
+    if not failure_cases.AUTO_SAVE or failure_reason(item) is None or any(line.startswith("Saved for diagnosis:") for line in item.diagnostics):
         return
     folder = save_failure_case(item, result.folder, settings)
     if folder is not None:

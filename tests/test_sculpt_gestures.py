@@ -250,3 +250,26 @@ def test_main_panels_dock_to_any_edge_and_are_remembered(tmp_path, monkeypatch):
     assert reopened.dockWidgetArea(reopened.mesh_tools_strip) == area.TopDockWidgetArea
     assert reopened.dockWidgetArea(reopened._settings_dock) == area.RightDockWidgetArea
     reopened.close()
+
+
+def test_model_browser_and_toolbars_dock_to_every_edge(tmp_path, monkeypatch):
+    from PySide6.QtCore import Qt as QtCore
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
+    monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(str(tmp_path / "all.ini"), QSettings.Format.IniFormat))
+    monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    window.show()
+    window.reference_dock.show()
+    area = QtCore.DockWidgetArea
+    for edge in (area.LeftDockWidgetArea, area.TopDockWidgetArea, area.BottomDockWidgetArea, area.RightDockWidgetArea):
+        window.addDockWidget(edge, window.reference_dock)
+        app.processEvents()
+        assert window.dockWidgetArea(window.reference_dock) == edge
+    # The workspace header is a fixed top bar, so the right-hand tools start beneath it.
+    assert window.toolBarArea(window._header_bar) == QtCore.ToolBarArea.TopToolBarArea
+    assert window.mesh_tools_strip.geometry().top() >= window._header_bar.geometry().bottom()
+    window.close()
