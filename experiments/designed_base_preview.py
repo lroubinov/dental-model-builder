@@ -23,6 +23,25 @@ from shapely import (
 from shapely.geometry import Point, Polygon
 from shapely.validation import explain_validity
 
+
+def robust_union(geometries, grid_size):
+    """Union with a fixed precision grid, retrying when GEOS reports a topology error."""
+    from shapely import make_valid, set_precision
+    from shapely.errors import GEOSException
+
+    try:
+        return union_all(geometries, grid_size=grid_size)
+    except GEOSException:
+        pass
+    # Snapping individual tiny triangles can create a collapsed ring. Union at
+    # full precision first, then snap the combined outline.
+    try:
+        return set_precision(make_valid(union_all(geometries)), grid_size)
+    except GEOSException:
+        pass
+    geometries = make_valid(set_precision(np.asarray(geometries, dtype=object), grid_size))
+    return union_all(geometries, grid_size=grid_size)
+
 from dental_model_builder.pipeline import _boundary_edges, _boundary_loops
 
 
@@ -254,8 +273,8 @@ def project_onto_base(mesh, *, included_outline=None):
         if interior is not None:
             projected = projected[~covers(interior, projected)]
         if len(projected):
-            batches.append(union_all(projected, grid_size=grid_size))
-    silhouette = union_all(batches, grid_size=grid_size)
+            batches.append(robust_union(projected, grid_size))
+    silhouette = robust_union(batches, grid_size)
     return silhouette.union(included_outline) if included_outline is not None else silhouette
 
 

@@ -29,6 +29,67 @@ from experiments.designed_base_preview import surface
 from experiments.level_upper_jaw_example import partial_rotation
 
 
+def bridge_tooth_islands(scan, score, field, threshold, *, width=4.5, max_gap=35.0):
+    """Keep the gum across a gap left by a missing tooth.
+
+    The cut keeps surface within the gingival margin of each crown. Where a
+    tooth is missing, the band around an isolated crown can separate from the
+    rest of the arch. Keep a band of `width` mm around the shortest surface
+    path that joins every isolated crown region to the main region.
+    Returns the field, the number of bridged regions and the bridge vertices.
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components, dijkstra
+
+    keep = field <= threshold
+    crown = score >= 0.5
+    edges = scan.edges_unique
+    a, b = edges.T
+    inside = keep[a] & keep[b]
+    count = len(keep)
+    graph = coo_matrix((np.ones(int(inside.sum()), dtype=np.uint8), (a[inside], b[inside])), shape=(count, count))
+    _, regions = connected_components(graph, directed=False)
+    crowned = np.unique(regions[keep & crown])
+    if len(crowned) < 2:
+        return field, 0, None
+    sizes = np.bincount(regions[keep & crown], minlength=regions.max() + 1)
+    main = int(np.argmax(sizes))
+    length = np.linalg.norm(scan.vertices[a] - scan.vertices[b], axis=1)
+    surface_graph = coo_matrix((np.r_[length, length], (np.r_[a, b], np.r_[b, a])), shape=(count, count)).tocsr()
+    field = field.copy()
+    bridged = 0
+    path_vertices = []
+    joined = regions == main
+    for island in crowned:
+        if island == main:
+            continue
+        # Ignore specks: they are handled as ordinary detached scan islands.
+        if np.count_nonzero((regions == island) & crown) < 50:
+            continue
+        sources = np.flatnonzero(joined & keep)
+        distance, predecessors, _ = dijkstra(surface_graph, directed=False, indices=sources, limit=max_gap,
+                                             min_only=True, return_predecessors=True)
+        targets = np.flatnonzero((regions == island) & keep)
+        reach = distance[targets]
+        if not np.isfinite(reach).any():
+            continue
+        node = int(targets[np.argmin(reach)])
+        path = []
+        while node >= 0:
+            path.append(node)
+            node = int(predecessors[node])
+        path = np.asarray(path)
+        tube = dijkstra(surface_graph, directed=False, indices=path, min_only=True, limit=width + 3.0)
+        tube[~np.isfinite(tube)] = width + 3.0
+        field = np.minimum(field, threshold + tube - width)
+        joined |= regions == island
+        bridged += 1
+        path_vertices.append(path)
+    if not bridged:
+        return field, 0, None
+    return field, bridged, np.concatenate(path_vertices)
+
+
 def saved_prediction(scan, use_gpu, progress, *, face_limit=DEFAULT_TOOTH_FACE_LIMIT, gpu_worker=None,
                      cache_only=False):
     from .recognition_setup import ensure_runtime, runtime_root
@@ -271,6 +332,7 @@ class ToothTrimCache:
     flagged_gum_vertices: np.ndarray | None = None
     supported_crowns: int = 0
     disconnected_fields: dict[tuple, str] = field(default_factory=dict)
+    bridged_gaps: int = 0
 
 
 def trim_by_teeth(
@@ -416,6 +478,9 @@ def trim_by_teeth(
             field = field + np.clip(displacement, -3, 3)
         if guard is not None:
             field, threshold = np.minimum(field - threshold, guard), 0.0
+        field, bridged, _ = bridge_tooth_islands(oriented, validation_score, field, threshold)
+        if bridged:
+            trim_cache.bridged_gaps = max(trim_cache.bridged_gaps, bridged)
         distance, margin = field, threshold
         digest = blake2b(np.ascontiguousarray(field), digest_size=16)
         digest.update(np.ascontiguousarray(validation_score >= 0.5))
@@ -490,6 +555,12 @@ def trim_by_teeth(
     else:
         trimmed, _, protected, _ = checked_trim(repair_field(distance, margin), margin, callback)
 
+    if trim_cache.bridged_gaps:
+        notices.append(
+            f"Kept the gum across {trim_cache.bridged_gaps} gap(s) between teeth, such as a missing tooth, "
+            "so the arch stays in one piece. Review the cut there."
+        )
+        review_required = True
     if removed_islands := trimmed.metadata.get("trim_removed_islands"):
         notices.append(f"Removed {removed_islands} small detached scan islands and verified the protected teeth.")
     if review_required:

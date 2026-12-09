@@ -909,29 +909,59 @@ def _build_hole_patch(mesh, rings, *, hollow, flat, boundary, loops):
     junction_ids = rim_ids[rim_counts > 1]
     expected = len(boundary) - sum(map(len, rings))
     diagnostics = {}
+
+    def accept_remesh(rebuilt, expected):
+        if rebuilt is None:
+            return None
+        # Detached one-triangle scraps near the repaired rim have no
+        # enclosed volume and must not be filled into double-sided shells.
+        counts = np.bincount(rebuilt.edges_unique_inverse)
+        open_count = np.count_nonzero(counts == 1)
+        if open_count:
+            scraps = (counts[rebuilt.edges_unique_inverse].reshape(-1, 3) == 1).all(axis=1)
+            if scraps.any() and 3 * scraps.sum() == open_count:
+                points = rebuilt.vertices[np.unique(rebuilt.faces[scraps])]
+                if cKDTree(mesh.vertices[rim_ids]).query(points)[0].max() <= 2.0:
+                    rebuilt.update_faces(~scraps)
+                    rebuilt.remove_unreferenced_vertices()
+                    expected = 0
+        if expected or (rebuilt.is_volume and rebuilt.body_count == 1):
+            rebuilt.metadata.update(mesh.metadata)
+            rebuilt.metadata["printable_open_draft"] = bool(expected)
+            if not expected and hollow:
+                verify_exported_opening(rebuilt)
+            return rebuilt
+        return None
+
     if max(map(len, rings)) >= 128:
         from .local_hole_fill import remesh_opening
 
-        rebuilt = remesh_opening(mesh, rings, flat=flat, boundary=boundary, diagnostics=diagnostics)
+        rebuilt = accept_remesh(
+            remesh_opening(mesh, rings, flat=flat, boundary=boundary, diagnostics=diagnostics), expected,
+        )
         if rebuilt is not None:
-            # Detached one-triangle scraps near the repaired rim have no
-            # enclosed volume and must not be filled into double-sided shells.
-            counts = np.bincount(rebuilt.edges_unique_inverse)
-            open_count = np.count_nonzero(counts == 1)
-            if open_count:
-                scraps = (counts[rebuilt.edges_unique_inverse].reshape(-1, 3) == 1).all(axis=1)
-                if scraps.any() and 3 * scraps.sum() == open_count:
-                    points = rebuilt.vertices[np.unique(rebuilt.faces[scraps])]
-                    if cKDTree(mesh.vertices[rim_ids]).query(points)[0].max() <= 2.0:
-                        rebuilt.update_faces(~scraps)
-                        rebuilt.remove_unreferenced_vertices()
-                        expected = 0
-            if expected or (rebuilt.is_volume and rebuilt.body_count == 1):
-                rebuilt.metadata.update(mesh.metadata)
-                rebuilt.metadata["printable_open_draft"] = bool(expected)
-                if not expected and hollow:
-                    verify_exported_opening(rebuilt)
-                return rebuilt
+            return rebuilt
+    try:
+        return _finish_or_repair(mesh, rings, expected, junction_ids, hollow=hollow, flat=flat,
+                                 diagnostics=diagnostics)
+    except CutClosureError as error:
+        # Last resort: remove existing crossings next to the opening, then
+        # rebuild the whole local area with MeshLib and verify it again.
+        from .local_hole_fill import remesh_opening
+
+        try:
+            rebuilt = accept_remesh(remesh_opening(
+                mesh, rings, flat=flat, boundary=boundary, diagnostics={}, clear_crossings=True,
+            ), expected)
+        except (ModelBuildError, ValueError):
+            rebuilt = None
+        if rebuilt is None:
+            raise error
+        rebuilt.metadata["crossing_clearance_repair"] = True
+        return rebuilt
+
+
+def _finish_or_repair(mesh, rings, expected, junction_ids, *, hollow, flat, diagnostics):
     try:
         return finish_hole_group(mesh, mesh, rings, expected, junction_ids, hollow=hollow, flat=flat)
     except CutClosureError as original_error:
@@ -1450,6 +1480,24 @@ def edit_printable(mesh, selected, *, smooth=False, hollow=False, smooth_strengt
                     if carved is not None:
                         candidate, changed = carved
                         selected_count = int((changed & original_marked).sum())
+                if candidate is None:
+                    # Last resort: clear existing crossings around the cut and
+                    # rebuild the whole opening with MeshLib, then verify it.
+                    from .local_hole_fill import remesh_opening
+
+                    groups = find_touching_holes(removed) if unresolved else []
+                    boundaries = [*loops, *(ring for group in groups for ring in group)]
+                    if boundaries and sum(map(len, boundaries)) == len(edges):
+                        retained = trimesh.Trimesh(vertices, faces[~marked], process=False)
+                        for flat in (True, False):
+                            try:
+                                replacement = remesh_opening(retained, boundaries, flat=flat, clear_crossings=True)
+                            except (ModelBuildError, ValueError):
+                                replacement = None
+                            if replacement is not None and replacement.is_volume and replacement.body_count == 1:
+                                candidate = replacement
+                                remeshed_cut = True
+                                break
                 if candidate is None:
                     reason = str(error).split(" Select a smaller patch", 1)[0]
                     raise CutClosureError(
