@@ -935,6 +935,7 @@ class MainWindow(QMainWindow):
         settings_menu = self.menuBar().addMenu("Settings")
         settings_menu.addAction("Language…", self._choose_ui_language)
         settings_menu.addAction(self._t("Batch report retention / שמירת דוחות Batch"), self._choose_batch_report_retention)
+        settings_menu.addAction("Open failure cases folder / תיקיית מקרי כשל", self._open_failure_cases_folder)
         self.gray_theme_action = view_menu.addAction("Gray workspace / ערכת צבעים אפורה")
         background = settings_menu.addAction("Viewport background / צבע רקע לתצוגה")
         background.triggered.connect(self._choose_workspace_background)
@@ -1774,6 +1775,12 @@ class MainWindow(QMainWindow):
 
     def _t(self, text):
         return localized_label(text, self.ui_language)
+
+    @Slot()
+    def _open_failure_cases_folder(self):
+        from .failure_cases import failure_cases_folder
+
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(failure_cases_folder())))
 
     def _collect_language_labels(self, panel):
         dynamic = (self.batch_position, self.live_batch, self.progress_text, self.recognition_triangle_label,

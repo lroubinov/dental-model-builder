@@ -611,6 +611,18 @@ def prepare_batch(sources, destination, settings: ModelSettings, progress, cance
     return result
 
 
+def _keep_failure_case(result, item, settings):
+    """Copy a failed model into the local failure-cases folder (failures only) and note where it went."""
+    from .failure_cases import failure_reason, save_failure_case
+
+    if failure_reason(item) is None or any(line.startswith("Saved for diagnosis:") for line in item.diagnostics):
+        return
+    folder = save_failure_case(item, result.folder, settings)
+    if folder is not None:
+        item.diagnostics.append(f"Saved for diagnosis: {folder}")
+        result.save_report()
+
+
 def save_batch_summary(result):
     with result.lock:
         path = result.folder / "batch_summary.json"
@@ -767,6 +779,7 @@ def _build_batch(sources, settings, result, progress, cancelled, gpu_worker, exe
         item.steps = [dict(step, background=True) for step in prefetched] + timer.steps
         item.recognition_triangles = recognition_triangle_counts(item.steps)
         result.append(item)
+        _keep_failure_case(result, item, settings)
         changed(result)
         if archive is not None and item.artifact and not item.review:
             artifact = output.relative_to(folder).as_posix()
@@ -780,6 +793,7 @@ def _build_batch(sources, settings, result, progress, cancelled, gpu_worker, exe
                     item.catalog_id, item.catalog_error = catalog_id, error
                     item.steps.append({"stage": "Archiving validated STL", "seconds": round(perf_counter() - begin, 3)})
                     item.elapsed_seconds = round(perf_counter() - started, 3)
+                    _keep_failure_case(result, item, settings)
                     result.save_report()
             changed(result)
     return result
