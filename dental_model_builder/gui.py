@@ -887,6 +887,7 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         self._init_tool_reorder()
         self._apply_tool_tooltips()
+        self._init_tool_shortcuts()
         self._apply_ui_language()
         self._restore_settings()
         if self.settings_store.contains("workspace_background"):
@@ -2059,12 +2060,43 @@ class MainWindow(QMainWindow):
         return [(i, layout.itemAt(i).widget()) for i in range(layout.count())
                 if isinstance(layout.itemAt(i).widget(), QToolButton)]
 
+    TOOL_SHORTCUTS = {
+        "brush_button": "B", "lasso_button": "L", "smooth_selection_button": "S", "add_volume_button": "A",
+        "fill_hole_button": "F", "delete_only_button": "Delete", "retainer_spacer_button": "R",
+        "cancel_selection_button": "Escape",
+    }
+
+    def _init_tool_shortcuts(self):
+        """One key per tool. Override a key by saving it under shortcuts/<button name> in the settings."""
+        from PySide6.QtGui import QKeySequence, QShortcut
+
+        self._tool_shortcuts = {}
+        for name, default in self.TOOL_SHORTCUTS.items():
+            button = getattr(self, name, None)
+            key = str(self.settings_store.value(f"shortcuts/{name}", default) or "")
+            if button is None or not key:
+                continue
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.activated.connect(lambda b=button: b.isEnabled() and b.click())
+            self._tool_shortcuts[name] = shortcut
+            tip = button.toolTip() or button.text()
+            button.setToolTip(f"{tip}  [{QKeySequence(key).toString()}]")
+
+    def _tool_items(self):
+        """Buttons and divider lines, in layout order, with their layout indexes."""
+        layout = self._tools_layout
+        return [(i, layout.itemAt(i).widget()) for i in range(layout.count())
+                if isinstance(layout.itemAt(i).widget(), (QToolButton, QFrame))]
+
     def _init_tool_reorder(self):
         self._tool_drag = None
+        for _, divider in self._tool_items():
+            if isinstance(divider, QFrame):
+                divider.setProperty("tool_key", "|")
         for _, button in self._tool_buttons():
             button.setProperty("tool_key", button.toolTip() or button.text())
             button.installEventFilter(self)
-        self._default_tool_order = [b.property("tool_key") for _, b in self._tool_buttons()]
+        self._default_tool_order = [b.property("tool_key") for _, b in self._tool_items()]
         saved = self.settings_store.value("tool_order")
         if isinstance(saved, str):
             saved = [saved]
@@ -2074,16 +2106,38 @@ class MainWindow(QMainWindow):
     def _apply_tool_order(self, keys):
         """Re-seat the tool buttons in the slots they already occupy; dividers and spacers stay put."""
         layout = self._tools_layout
-        slots = self._tool_buttons()
-        rank = {key: n for n, key in enumerate(keys)}
-        ordered = sorted((b for _, b in slots), key=lambda b: rank.get(b.property("tool_key"), len(rank)))
-        for _, button in slots:
-            layout.removeWidget(button)
-        for (index, _), button in zip(slots, ordered):
-            layout.insertWidget(index, button, 0, Qt.AlignmentFlag.AlignHCenter)
+        slots = self._tool_items()
+        widgets = [w for _, w in slots]
+        defaults = [w.property("tool_key") for w in widgets]
+        saved = [k for k in keys if k in defaults or k == "|"]
+        if "|" not in keys:  # an order saved before dividers were recorded: keep the dividers where they are
+            buttons = [k for k in saved if k != "|"]
+            buttons += [k for k in defaults if k != "|" and k not in buttons]
+            saved = [k if k == "|" else buttons.pop(0) for k in defaults]
+        order = []
+        for key in saved:
+            if key in order and key != "|":
+                continue
+            order.append(key)
+        for n, key in enumerate(defaults):  # tools added after the order was saved keep their default neighbor
+            if key != "|" and key not in order:
+                before = next((k for k in reversed(defaults[:n]) if k in order and k != "|"), None)
+                order.insert(order.index(before) + 1 if before else 0, key)
+        dividers = [w for w in widgets if w.property("tool_key") == "|"]
+        by_key = {w.property("tool_key"): w for w in widgets if w.property("tool_key") != "|"}
+        sequence = []
+        for key in order:
+            widget = dividers.pop(0) if key == "|" and dividers else by_key.get(key)
+            if widget is not None and widget not in sequence:
+                sequence.append(widget)
+        sequence += [w for w in widgets if w not in sequence]
+        for widget in widgets:
+            layout.removeWidget(widget)
+        for (index, _), widget in zip(slots, sequence):
+            layout.insertWidget(index, widget, 0, Qt.AlignmentFlag.AlignHCenter)
 
     def _save_tool_order(self):
-        self.settings_store.setValue("tool_order", [b.property("tool_key") for _, b in self._tool_buttons()])
+        self.settings_store.setValue("tool_order", [b.property("tool_key") for _, b in self._tool_items()])
 
     def _tool_drag_event(self, button, event):
         kind = event.type()
@@ -6356,7 +6410,7 @@ class MainWindow(QMainWindow):
         if actor is None:
             overlay = pv.PolyData(self.edit_vertices, cells)
             actor = self.plotter.add_mesh(overlay, name="manual_selection_preview", pickable=False,
-                                          color="#ef3340", opacity=0.92, smooth_shading=False,
+                                          color="#ef3340", opacity=0.5, smooth_shading=False,
                                           lighting=False, render=False)
         else:
             actor.mapper.dataset.SetPolys(cells)
@@ -6472,11 +6526,17 @@ class MainWindow(QMainWindow):
         if not accepted:
             return
         self.settings_store.setValue("retainer_spacer_mm", thickness)
-        if not self._loaded_scan_editable():
-            self.cleanup_status.setText("מרווח לקיבוע זמין על הסריקה הטעונה, לפני בניית המודל.")
+        if self._loaded_scan_editable():
+            target = self._source_edit_mesh()
+            local = np.searchsorted(np.flatnonzero(self.active_face_mask), marked)
+        elif self.printable_edit_mesh is not None and self.scan_edit_state is not None:
+            target = self.printable_edit_mesh
+            local = marked[self.printable_editable_faces[marked]]
+            if not len(local):
+                self.cleanup_status.setText("האזור המסומן נמצא בבסיס שאינו ניתן לעריכה.")
+                return
+        else:
             return
-        target = self._source_edit_mesh()
-        local = np.searchsorted(np.flatnonzero(self.active_face_mask), marked)
         points = retainer_spacer_points(target.vertices, target.faces, local, thickness)
         if not np.any(points != np.asarray(target.vertices)):
             self.cleanup_status.setText("אין שינוי: האזור המסומן קטן מדי.")

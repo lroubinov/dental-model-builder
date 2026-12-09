@@ -448,3 +448,55 @@ def test_retainer_spacer_raises_the_marked_scan_area(tmp_path, monkeypatch):
     assert (grown < -1e-6).sum() == 0
     monkeypatch.setattr(gui.MainWindow, "_confirm_document_change", lambda self, proceed, *args, **kwargs: proceed())
     window.close()
+
+
+def test_tool_moved_across_a_divider_stays_there_after_restart(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
+    monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    ini = str(tmp_path / "divider.ini")
+    monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(ini, QSettings.Format.IniFormat))
+    monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    undo = window.undo_edit_button
+    layout = window._tools_layout
+    divider_index = next(i for i, w in window._tool_items() if w.property("tool_key") == "|" and i < layout.indexOf(undo))
+    layout.removeWidget(undo)
+    layout.insertWidget(divider_index, undo, 0, Qt.AlignmentFlag.AlignHCenter)
+    window._save_tool_order()
+    expected = [w.property("tool_key") for _, w in window._tool_items()]
+    window.close()
+    again = gui.MainWindow()
+    again.watch_timer.stop()
+    assert [w.property("tool_key") for _, w in again._tool_items()] == expected
+    again.close()
+
+
+def test_retainer_spacer_works_on_a_built_model(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
+    monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(str(tmp_path / "b.ini"), QSettings.Format.IniFormat))
+    monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
+    monkeypatch.setattr(gui.QInputDialog, "getDouble", lambda *args, **kwargs: (0.3, True))
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    mesh = trimesh.creation.icosphere(subdivisions=4, radius=5)
+    window.source_mesh = mesh
+    window._initialize_manual_edit(mesh)
+    window.result = gui.PipelineResult(stages={"Printable model": mesh}, report=gui.MeshReport.from_mesh(mesh))
+    window._display_mesh(mesh, "Printable model")
+    window.add_volume_button.click()
+    centers = window.edit_vertices[window.edit_faces].mean(axis=1)
+    window.pending_face_mask[centers[:, 2] > 3.6] = True
+    before = np.linalg.norm(window.printable_edit_mesh.vertices, axis=1).max()
+    window._add_retainer_spacer()
+    until = time.monotonic() + 30
+    while (window.printable_edit_thread is not None or window.busy) and time.monotonic() < until:
+        app.processEvents()
+        time.sleep(.005)
+    after = np.linalg.norm(window.result.final_mesh.vertices, axis=1).max()
+    assert after > before + 0.15, window.cleanup_status.text()
+    monkeypatch.setattr(gui.MainWindow, "_confirm_document_change", lambda self, proceed, *a, **k: proceed())
+    window.close()

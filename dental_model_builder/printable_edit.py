@@ -1903,8 +1903,14 @@ def retainer_spacer_points(points, faces, selected, thickness):
         mean = np.column_stack([np.bincount(rows, shift[cols, k], minlength=len(ids)) for k in range(3)]) / degree
         shift = 0.5 * shift + 0.5 * mean
         shift[distance <= 0] = 0.
+    position = points[ids] + shift
+    # Relax the raised patch itself (marked border fixed) so the added layer is smooth, not just offset.
+    for _ in range(6):
+        mean = np.column_stack([np.bincount(rows, position[cols, k], minlength=len(ids)) for k in range(3)]) / degree
+        free = distance > 0
+        position[free] = 0.5 * position[free] + 0.5 * mean[free]
     result = points.copy()
-    result[ids] += shift
+    result[ids] = position
     return result
 
 
