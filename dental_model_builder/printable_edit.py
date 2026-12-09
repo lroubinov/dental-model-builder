@@ -1742,7 +1742,8 @@ def compress_protrusion(points, faces, movable, crosses, center, radius, strengt
     idx = np.searchsorted(verts, movable)
     fade = np.clip((1. - r[idx]) / 0.45, 0., 1.)
     drop = np.maximum(0., h[idx] - level) * fade**2 * (3. - 2.*fade)
-    return -(min(0.55, 0.5 * strength) * drop)[:, None] * axis
+    # A narrow pin should vanish in a few dabs, as with MeshMixer's Smooth.
+    return -(min(0.55, 0.75 * strength) * drop)[:, None] * axis
 
 
 def folded_smooth_faces(before, after, axis=None):
