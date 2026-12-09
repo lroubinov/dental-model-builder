@@ -5876,7 +5876,7 @@ class MainWindow(QMainWindow):
                 max(0.25, self.shrink_amount.value() / 100) if self._sculpt_mode() == "shrink" else 1.),
             self.brush_radius.value(),
             shrink=self._sculpt_mode() == "shrink", flatten=self._sculpt_mode() == "flatten",
-            add=draw, center=point, **draw_options,
+            add=draw, center=point, despike=self._sculpt_mode() == "smooth", **draw_options,
         )
         if changed:
             if self.sculpt_chunks is not None:

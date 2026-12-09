@@ -2278,7 +2278,70 @@ class LiveSmoothBrush:
             return points[movable]
         return np.asarray(safe.vertices)[local]
 
-    def dab(self, selected, strength, radius, *, shrink=False, flatten=False, add=False, center=None, subtract=False, hardness=0., auto_smooth=0., polish=False, check_smooth_collision=True):
+    def _despike(self, selected, strength, threshold=0.08):
+        """Lower pins and irregular spikes toward the mean of their neighbors, like MeshMixer's Smooth.
+
+        Only vertices whose whole one-ring lies in the dab are touched, and only when they stick out of the
+        neighbor average by more than `threshold` mm. Lowering a protrusion thins the model, so it does not need
+        the collision test that stalls the regular smoothing step on thin spikes.
+        """
+        faces = self.faces[selected]
+        points = self.points
+        ids, counts = np.unique(faces, return_counts=True)
+        interior = (counts == self.counts[ids]) & ~self.open_rim[ids]
+        if self.floor is not None:
+            interior &= points[ids, 2] > self.floor + 0.5
+        if not interior.any():
+            return False
+        local_faces = np.searchsorted(ids, faces)
+        before = trimesh.triangles.cross(points[faces])
+        edges = sculpt_edges(local_faces, len(ids))
+        rows, cols = np.vstack((edges, edges[:, ::-1])).T
+        degree = np.maximum(np.bincount(rows, minlength=len(ids)), 1)[:, None]
+        mean = np.column_stack([np.bincount(rows, points[ids][cols, k], minlength=len(ids)) for k in range(3)]) / degree
+        normals = sum_sculpt_normals(local_faces, before, len(ids))
+        normals /= np.maximum(np.linalg.norm(normals, axis=1), 1e-12)[:, None]
+        # Two rounds of neighbor averaging: a narrow pin sits well above the mean of its wider surroundings.
+        wide = np.column_stack([np.bincount(rows, mean[cols, k], minlength=len(ids)) for k in range(3)]) / degree
+        height = ((points[ids] - wide) * normals).sum(axis=1)
+        spike = interior & (height > threshold)
+        if not spike.any():
+            return False
+        factor = min(0.6, 0.8 * float(np.clip(strength, 0.05, 1.0)))
+        trial = points[ids].copy()
+        trial[spike] -= (factor * height[spike])[:, None] * normals[spike]
+        for _ in range(4):  # back off the vertices whose triangles would fold over
+            after = trimesh.triangles.cross(trial[local_faces])
+            folded = np.einsum("ij,ij->i", before, after) <= 0
+            if not folded.any():
+                break
+            bad = np.isin(np.arange(len(ids)), local_faces[folded])
+            trial[bad & spike] = 0.5 * (trial[bad & spike] + points[ids][bad & spike])
+        else:  # still folded: keep the original position for those vertices and move the rest
+            after = trimesh.triangles.cross(trial[local_faces])
+            folded = np.einsum("ij,ij->i", before, after) <= 0
+            bad = np.isin(np.arange(len(ids)), local_faces[folded])
+            trial[bad] = points[ids][bad]
+            after = trimesh.triangles.cross(trial[local_faces])
+        moved = np.linalg.norm(trial - points[ids], axis=1).max()
+        if moved < 0.003:
+            return False
+        points[ids] = trial
+        self.offset_bound = max(self.offset_bound, float(np.linalg.norm(trial[spike] - self.original[ids[spike]], axis=1).max()))
+        self.affected_faces = selected
+        self.has_editable_interior = True
+        if self.surface is not None:
+            self.normal_sums[ids] += sum_sculpt_normals(local_faces, after - before, len(ids))
+            self._refresh_normals(ids)
+        return True
+
+    def dab(self, selected, strength, radius, *, shrink=False, flatten=False, add=False, **options):
+        despiked = False
+        if options.pop("despike", False) and not (add or flatten or shrink or options.get("subtract")):
+            despiked = self._despike(selected, strength)
+        return self._dab_core(selected, strength, radius, shrink=shrink, flatten=flatten, add=add, **options) or despiked
+
+    def _dab_core(self, selected, strength, radius, *, shrink=False, flatten=False, add=False, center=None, subtract=False, hardness=0., auto_smooth=0., polish=False, check_smooth_collision=True):
         faces = self.faces[selected]
         points = self.points
         if add:
