@@ -924,6 +924,7 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self.setAcceptDrops(True)
         self._init_tool_reorder()
+        self._apply_tool_tooltips()
         self._apply_ui_language()
         self._restore_settings()
         if self.settings_store.contains("workspace_background"):
@@ -1488,11 +1489,34 @@ class MainWindow(QMainWindow):
         self.smooth_strength.setToolTip("עוצמת ההחלקה בכל לחיצה או גרירה.")
         self.smooth_strength.hide()
         self.smooth_mode = QComboBox()
-        self.smooth_mode.addItem("Flatten · השטחה", "flatten")
-        self.smooth_mode.addItem("Smooth · החלקה עדינה", "smooth")
-        self.smooth_mode.addItem("Shrink smooth · כיווץ", "shrink")
-        self.smooth_mode.addItem("Draw / Add · הוספת נפח", "add")
-        self.smooth_mode.addItem("Simplify · פישוט", "simplify")
+        for label, key, help_text in (
+            ("Smooth · החלקה", "smooth",
+             "Smooth: softens bumps, pins and rough spots and keeps the overall shape. Raise Shrink to also pull a bump inward. / "
+             "החלקה: מרככת בליטות, סיכות וגבשושיות ושומרת על הצורה. הגדלת Shrink מושכת גם את הבליטה פנימה."),
+            ("Flatten · השטחה", "flatten",
+             "Flatten: levels the area toward one plane taken from its surroundings, for walls and bases. / "
+             "השטחה: מיישרת את האזור למישור אחד לפי הסביבה, לדפנות ולבסיס."),
+            ("Draw / Add · הוספת נפח", "add",
+             "Add: builds up material along the average surface direction. Ctrl removes material. / "
+             "הוספת נפח: מוסיפה חומר בכיוון המשטח. עם Ctrl מסירה חומר."),
+        ):
+            self.smooth_mode.addItem(label, key)
+            self.smooth_mode.setItemData(self.smooth_mode.count() - 1, help_text, Qt.ItemDataRole.ToolTipRole)
+        self.shrink_amount = SliderSpinBox()
+        self.shrink_amount.setRange(0, 100)
+        self.shrink_amount.setSingleStep(10)
+        self.shrink_amount.setValue(0)
+        self.shrink_amount.setPrefix("Shrink ")
+        self.shrink_amount.setSuffix(" %")
+        self.shrink_amount.setToolTip(
+            "Shrink: besides smoothing, pull the bump inward so the volume gets smaller. 0 = smoothing only. / "
+            "כיווץ: מעבר להחלקה, מושך את הבליטה פנימה כך שהנפח קטן. 0 = החלקה בלבד.")
+        self.shrink_amount.hide()
+        self.simplify_mesh = QCheckBox("Simplify")
+        self.simplify_mesh.setToolTip(
+            "Simplify: reduces the number of triangles under the brush without changing the shape. Works with Dyntopo. / "
+            "פישוט: מצמצם את מספר המשולשים מתחת למברשת בלי לשנות צורה. פועל עם Dyntopo.")
+        self.simplify_mesh.toggled.connect(self._sculpt_mode_changed)
         self.dyntopo = QCheckBox("Dyntopo")
         self.dynamic_detail = ScrollSafeDoubleSpinBox()
         self.dynamic_detail.setRange(0.10, 2.0)
@@ -1501,6 +1525,7 @@ class MainWindow(QMainWindow):
         self.dynamic_detail.setSuffix(" mm")
         self.dynamic_detail.setToolTip(self._t('Dyntopo target edge length'))
         self.dyntopo.toggled.connect(self._update_sculpt_buttons)
+        self.dyntopo.toggled.connect(lambda on: None if on else self.simplify_mesh.setChecked(False))
         self.dyntopo.setToolTip("Shift + drag to sculpt with local topology changes")
         self.add_volume_button = mesh_tool_button("Add", "add")
         self.add_volume_button.setToolTip("הוסף נפח בכיוון המשטח הממוצע. החזק Shift ולחץ או גרור.")
@@ -1727,6 +1752,7 @@ class MainWindow(QMainWindow):
         self.auto_smooth.setValue(25)
         sculpt_row.addWidget(self.ignore_smooth_crossings)
         sculpt_row.addWidget(self.dyntopo)
+        sculpt_row.addWidget(self.simplify_mesh)
         self.refine_method = QComboBox()
         for name, value in (("Subdivide Collapse", "both"), ("Subdivide Edges", "subdivide"), ("Collapse Edges", "collapse")):
             self.refine_method.addItem(name, value)
@@ -1745,6 +1771,7 @@ class MainWindow(QMainWindow):
         self.dyntopo.hide()
         self.dynamic_detail.hide()
         option_row.addWidget(self.smooth_strength)
+        option_row.addWidget(self.shrink_amount)
         self.shift_hint.setWordWrap(True)
         option_row.addWidget(self.shift_hint, 1)
         option_row.addStretch()
@@ -2013,6 +2040,45 @@ class MainWindow(QMainWindow):
         splash.deleteLater()
         dialog.exec()
 
+    TOOL_HELP = {
+        "Brush": "Brush: paint to select an area (hold Shift). Edit tools then act on the selection. / מברשת: צביעת אזור לבחירה (עם Shift). הכלים פועלים על הבחירה.",
+        "Lasso": "Lasso: draw an outline to select an area (hold Shift). / לאסו: ציור קו סביב אזור לבחירה (עם Shift).",
+        "Clear selection": "Clear selection: removes the current selection without changing the model. / ניקוי בחירה: מבטל את הסימון בלי לשנות את המודל.",
+        "Undo": "Undo: cancels the last edit (Ctrl+Z). / ביטול הפעולה האחרונה (Ctrl+Z).",
+        "Redo": "Redo: restores the edit you just undid (Ctrl+Y). / שחזור הפעולה שבוטלה (Ctrl+Y).",
+        "Reset": "Reset: returns the model to the state before your manual edits. / איפוס: מחזיר את המודל למצב שלפני העריכות הידניות.",
+        "Smooth brush": "Smooth: shrink or soften bumps under the brush (hold Shift and drag). Mode, Strength and Shrink are in the bar above. / החלקה: ריכוך בליטות מתחת למברשת (Shift וגרירה).",
+        "Add": "Add: build up material under the brush (hold Shift and drag, Ctrl removes). / הוספת נפח: בונה חומר מתחת למברשת (Shift וגרירה, Ctrl מסיר).",
+        "Add tooth": "Add tooth: choose a library tooth, mark its place on the model and attach it. / הוספת שן: בחירת שן מהספרייה, סימון מקום וחיבור למודל.",
+        "Remove added tooth": "Remove added tooth: deletes a tooth you added and restores the surface under it. / הסרת שן שנוספה והחזרת המשטח שמתחתיה.",
+        "Print supports…": "Print supports: adds a bar or foot so the model stands for printing. / תמיכות הדפסה: מוסיף בר או רגלית להדפסה במצב עומד.",
+        "Color Model": "Color Model: previews gums and teeth in natural colors. Display only, it does not change the file. / צביעת מודל: תצוגה צבעונית של חניכיים ושיניים, בלי לשנות את הקובץ.",
+        "Export settings": "Export settings: file naming template for exports. / הגדרות ייצוא: תבנית שם הקובץ.",
+        "Delete & fill": "Delete & fill: removes the selected area and closes the opening. / מחיקה ומילוי: מסיר את האזור ומסגור את הפתח.",
+        "Delete only": "Delete only: removes the selected triangles and leaves the opening. / מחיקה בלבד: מסיר את האזור ומשאיר פתח.",
+        "Find & fill hole": "Find & fill hole: finds holes in the mesh and closes the one you choose. / איתור ומילוי חור.",
+        "Remove islands": "Remove islands: deletes small disconnected pieces and keeps the main mesh. / הסרת איים: מוחק חלקים קטנים מנותקים.",
+        "Find similar brackets": "Find similar brackets: mark one bracket, then find the others like it. / חיפוש ברקטים דומים לברקט שסומן.",
+        "הוסף מודל נוסף": "Add another model (for example the opposite jaw) as a layer. / הוספת מודל נוסף כשכבה, למשל הלסת הנגדית.",
+        "מקם מודל": "Move and rotate the active model layer. / הזזה וסיבוב של שכבת המודל הפעילה.",
+        "מודלים נוספים": "Show or hide the Model Browser panel. / הצגת או הסתרת חלון רשימת המודלים.",
+        "מיקום שן": "Show the tooth placement panel. / הצגת חלונית מיקום השן.",
+        "מפת מגעים": "Contact map: colors where the two jaws touch or are close. / מפת מגעים: צבע לפי קרבה בין שתי הלסתות.",
+        "הדמיית פתיחת לסת": "Jaw opening: simulates opening the bite on the articulator. / פתיחת לסת: הדמיית פתיחת הסגר.",
+        "הוסף Articulator": "Add an articulator connecting the two jaws. / חיבור הלסתות באמצעות ארטיקולטור.",
+        "חרוט על הארטיקולטור": "Engrave text on the articulator connector. / חריטת טקסט על מחבר הארטיקולטור.",
+    }
+
+    def _apply_tool_tooltips(self):
+        """Every icon button explains itself on hover. Existing longer tips are kept."""
+        found = {id(b): b for b in self.findChildren(QToolButton)}
+        found.update({id(v): v for v in vars(self).values() if isinstance(v, QToolButton)})
+        for button in found.values():
+            key = button.text()
+            help_text = self.TOOL_HELP.get(key)
+            if help_text and (not button.toolTip() or button.toolTip() == key or len(button.toolTip()) < 45):
+                button.setToolTip(help_text)
+
     # --- reorderable tool icons -------------------------------------------------------------
     def _tool_buttons(self):
         layout = self._tools_layout
@@ -2168,7 +2234,7 @@ class MainWindow(QMainWindow):
         for widget, source in self._language_labels:
             widget.setText(self._t(source))
             if isinstance(widget, QToolButton) and widget.objectName() == "mesh_tool":
-                widget.setToolTip(self._t(source))
+                widget.setToolTip(self.TOOL_HELP.get(source) or self._t(source))
                 widget.setAccessibleName(self._t(source))
         for widget, sources in ((self.model_type, [self.model_type.itemData(i) for i in range(self.model_type.count())]),
                                 (self.engraving_side, self._engraving_side_names),
@@ -5371,8 +5437,18 @@ class MainWindow(QMainWindow):
             self.smooth_mode.setCurrentIndex(self.smooth_mode.findData("add"))
         self._set_edit_tool("smooth" if checked else None)
 
+    def _sculpt_mode(self):
+        """The effective mode: the combo's Smooth also covers Shrink (slider above 0) and Simplify (checkbox)."""
+        base = self.smooth_mode.currentData()
+        if base == "smooth":
+            if self.simplify_mesh.isChecked():
+                return "simplify"
+            if self.shrink_amount.value() > 0:
+                return "shrink"
+        return base
+
     def _sculpt_mode_changed(self):
-        if self.smooth_mode.currentData() == "simplify":
+        if self.simplify_mesh.isChecked() and not self.dyntopo.isChecked():
             self.dyntopo.setChecked(True)
         self._update_sculpt_buttons()
 
@@ -5409,11 +5485,11 @@ class MainWindow(QMainWindow):
     @Slot()
     def _update_sculpt_buttons(self):
         editing = self.edit_tool == "smooth"
-        adding = self.smooth_mode.currentData() == "add"
-        dynamic_tool = editing and self.smooth_mode.currentData() in {"add", "simplify", "smooth"}
+        adding = self._sculpt_mode() == "add"
+        dynamic_tool = editing and self._sculpt_mode() in {"add", "simplify", "smooth"}
         self.sculpt_settings.setVisible(dynamic_tool)
         self.draw_direction.setVisible(editing and adding)
-        self.auto_smooth.setVisible(dynamic_tool and self.smooth_mode.currentData() != "smooth")
+        self.auto_smooth.setVisible(dynamic_tool and self._sculpt_mode() != "smooth")
         self.hardness.setVisible(dynamic_tool)
         for control in (self.refine_method, self.detailing):
             control.setVisible(dynamic_tool and self.dyntopo.isChecked())
@@ -5421,11 +5497,13 @@ class MainWindow(QMainWindow):
                                      and self.detailing.currentData() in {"constant", "manual"})
         self.dyntopo.setVisible(dynamic_tool)
         self.dynamic_detail.setVisible(dynamic_tool and self.dyntopo.isChecked())
+        self.shrink_amount.setVisible(editing and self.smooth_mode.currentData() == "smooth")
+        self.simplify_mesh.setVisible(dynamic_tool and self.smooth_mode.currentData() == "smooth" and self.dyntopo.isChecked())
         self.smooth_selection_button.setChecked(editing and not adding)
         self.add_volume_button.setChecked(editing and adding)
 
     def _start_smooth_tool(self, checked):
-        if checked and self.smooth_mode.currentData() == "add":
+        if checked and self._sculpt_mode() == "add":
             self.smooth_mode.setCurrentIndex(self.smooth_mode.findData("smooth"))
         self._set_edit_tool("smooth" if checked else None)
 
@@ -5450,7 +5528,7 @@ class MainWindow(QMainWindow):
             return
         if not stroke:
             return
-        mode = self.smooth_mode.currentData()
+        mode = self._sculpt_mode()
         if not self.smooth_stroke_changed and (self._loaded_scan_editable() or mode in {"add", "flatten"} or self.live_smooth.has_editable_interior
                                                or self._has_open_printable_draft()):
             if mode == "add" and self.live_smooth.add_clearance_limited:
@@ -5569,11 +5647,11 @@ class MainWindow(QMainWindow):
             mapper.SetScalarVisibility(colors is not None)
 
     def _dynamic_mode_selected(self):
-        mode = self.smooth_mode.currentData()
+        mode = self._sculpt_mode()
         return mode == "simplify" or (mode in {"smooth", "add"} and self.dyntopo.isChecked())
 
     def _apply_smooth_dab(self, selected, point) -> bool:
-        mode = self.smooth_mode.currentData()
+        mode = self._sculpt_mode()
         modifiers = self.sculpt_modifiers
         polish = bool(modifiers & Qt.KeyboardModifier.AltModifier)
         draw = mode == "add" and not polish
@@ -5629,8 +5707,10 @@ class MainWindow(QMainWindow):
             point = (point - transform[:3, 3]) @ transform[:3, :3]
         was_limited = self.live_smooth.add_clearance_limited
         changed = self.live_smooth.dab(
-            selected, self.smooth_strength.value() / 100, self.brush_radius.value(),
-            shrink=self.smooth_mode.currentData() == "shrink", flatten=self.smooth_mode.currentData() == "flatten",
+            selected, self.smooth_strength.value() / 100 * (
+                max(0.25, self.shrink_amount.value() / 100) if self._sculpt_mode() == "shrink" else 1.),
+            self.brush_radius.value(),
+            shrink=self._sculpt_mode() == "shrink", flatten=self._sculpt_mode() == "flatten",
             add=draw, center=point, **draw_options,
         )
         if changed:
@@ -5649,8 +5729,8 @@ class MainWindow(QMainWindow):
         scan = self._loaded_scan_editable()
         if self.edit_tool != "smooth" or self.busy or (self.printable_edit_mesh is None and not scan):
             return
-        if self.smooth_mode.currentData() == "simplify" or (
-                self.smooth_mode.currentData() in {"add", "smooth"} and self.dyntopo.isChecked()):
+        if self._sculpt_mode() == "simplify" or (
+                self._sculpt_mode() in {"add", "smooth"} and self.dyntopo.isChecked()):
             return
         self._ensure_manual_spatial_index()
         if self.live_smooth is None:
@@ -5672,7 +5752,7 @@ class MainWindow(QMainWindow):
             self.plotter.render()
         self.live_smooth.prepare_incidence()
         self.live_smooth.prepare_collision()
-        if self.smooth_mode.currentData() == "add":
+        if self._sculpt_mode() == "add":
             self.live_smooth.prepare_add_clearance()
 
     @Slot()
@@ -7069,7 +7149,7 @@ class MainWindow(QMainWindow):
             and self._loaded_scan_editable() and self.live_smooth is not None else None,
             checked_live=smoothed_vertices is not None and self.live_smooth is not None
             and self.live_smooth.all_dabs_checked,
-            shrink_smooth=smooth and self.smooth_mode.currentData() != "smooth",
+            shrink_smooth=smooth and self._sculpt_mode() != "smooth",
         )
         self.printable_edit_thread = thread
         self.printable_edit_worker = worker

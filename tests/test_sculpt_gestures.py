@@ -76,7 +76,8 @@ def test_mouse_strokes_commit(tmp_path, monkeypatch, printable, dyntopo):
                                ("simplify", Qt.KeyboardModifier.ShiftModifier),
                                ("simplify", Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.AltModifier),
                                ("simplify", Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.AltModifier)):
-            window.smooth_mode.setCurrentIndex(window.smooth_mode.findData(mode))
+            window.simplify_mesh.setChecked(mode == "simplify")
+            window.smooth_mode.setCurrentIndex(window.smooth_mode.findData("smooth" if mode == "simplify" else mode))
             window.plotter.render()
             app.processEvents()
             previous = current()
@@ -105,7 +106,7 @@ def test_mouse_strokes_commit(tmp_path, monkeypatch, printable, dyntopo):
             if mode == "simplify" and modifier & Qt.KeyboardModifier.AltModifier:
                 np.testing.assert_array_equal(current().faces, previous.faces)
                 assert np.max(np.abs(current().vertices - previous.vertices)) > 0.001
-                assert window.smooth_mode.currentData() == "simplify"
+                assert window._sculpt_mode() == "simplify"
             np.testing.assert_allclose(window.plotter.camera.position, camera)
             if mode == "add" and modifier != Qt.KeyboardModifier.AltModifier:
                 delta = current().bounds[1, 2] - previous.bounds[1, 2]
@@ -395,3 +396,25 @@ def test_tool_icons_can_be_reordered_and_the_order_is_remembered(tmp_path, monke
     again._reset_panel_layout()
     assert [b.property("tool_key") for _, b in again._tool_buttons()] == keys
     again.close()
+
+
+def test_sculpt_modes_are_smooth_flatten_add_with_shrink_and_simplify_options(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
+    monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(str(tmp_path / "m.ini"), QSettings.Format.IniFormat))
+    monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    keys = [window.smooth_mode.itemData(i) for i in range(window.smooth_mode.count())]
+    assert keys == ["smooth", "flatten", "add"] and window.smooth_mode.currentData() == "smooth"
+    assert window._sculpt_mode() == "smooth"
+    window.shrink_amount.setValue(40)
+    assert window._sculpt_mode() == "shrink"
+    window.simplify_mesh.setChecked(True)
+    assert window._sculpt_mode() == "simplify" and window.dyntopo.isChecked()
+    window.dyntopo.setChecked(False)
+    assert not window.simplify_mesh.isChecked()
+    assert all(window.smooth_mode.itemData(i, Qt.ItemDataRole.ToolTipRole) for i in range(3))
+    assert "Undo" in window.undo_edit_button.toolTip() and len(window.reset_edit_button.toolTip()) > 30
+    window.close()
