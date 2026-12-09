@@ -1788,7 +1788,7 @@ class MainWindow(QMainWindow):
         divider.setFrameShape(QFrame.Shape.VLine)
         reference_tools.addWidget(divider)
         self.reference_panel_layout.addLayout(reference_tools)
-        self.reference_reopen = mesh_tool_button("מודלים נוספים", "arch_pair")
+        self.reference_reopen = mesh_tool_button("מודלים נוספים", "layers")
         self.reference_reopen.clicked.connect(self._show_models_panel)
         self.reference_reopen.setCheckable(True)
         self.tooth_reopen = mesh_tool_button("מיקום שן", "tooth_rotate")
