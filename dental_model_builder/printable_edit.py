@@ -1858,6 +1858,66 @@ def smooth_patch_offsets(original, selected_faces, movable, strength, brush_radi
     raise ModelBuildError("Smoothing would fold a triangle. Try a smaller selection.")
 
 
+def _ridge_signal(points, normals, edges, scale):
+    """Height of every vertex above the surface smoothed at `scale` mm (positive: sticks out)."""
+    from scipy.sparse import coo_matrix, diags
+
+    n = len(points)
+    lengths = np.linalg.norm(points[edges[:, 0]] - points[edges[:, 1]], axis=1)
+    step = max(float(np.mean(lengths)), 1e-6)
+    graph = coo_matrix((np.ones(2 * len(edges)), (np.r_[edges[:, 0], edges[:, 1]], np.r_[edges[:, 1], edges[:, 0]])),
+                       shape=(n, n)).tocsr()
+    walk = diags(1. / np.maximum(np.asarray(graph.sum(axis=1)).ravel(), 1.)) @ graph
+    smooth = points.copy()
+    for _ in range(max(1, int(round((scale / step) ** 2 / 2)))):
+        smooth = walk @ smooth
+    return ((points - smooth) * normals).sum(axis=1)
+
+
+def trace_retainer_path(vertices, faces, start, end, *, half_width=0.8, margin=8.):
+    """Trace a retainer wire between two clicked points and return the faces that cover it.
+
+    A bonded wire is a faint, sharp-edged strap, so its edges (strong local change of the surface normal) guide a
+    shortest path from `start` to `end`; every face within `half_width` mm of that path is returned.
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import dijkstra
+    from scipy.spatial import cKDTree
+
+    vertices = np.asarray(vertices, dtype=float)
+    faces = np.asarray(faces)
+    start, end = np.asarray(start, dtype=float), np.asarray(end, dtype=float)
+    low, high = np.minimum(start, end) - margin, np.maximum(start, end) + margin
+    near = np.flatnonzero(((vertices >= low) & (vertices <= high)).all(axis=1))
+    if len(near) < 20:
+        return np.empty(0, dtype=np.int64)
+    inside = np.zeros(len(vertices), dtype=bool)
+    inside[near] = True
+    patch_faces = np.flatnonzero(inside[faces].all(axis=1))
+    local_of = np.full(len(vertices), -1)
+    local_of[near] = np.arange(len(near))
+    patch = trimesh.Trimesh(vertices[near], local_of[faces[patch_faces]], process=False)
+    points, normals, edges = patch.vertices, patch.vertex_normals, patch.edges_unique
+    lengths = np.linalg.norm(points[edges[:, 0]] - points[edges[:, 1]], axis=1)
+    sharp = 1. - np.einsum("ij,ij->i", normals[edges[:, 0]], normals[edges[:, 1]])
+    scale = max(float(np.percentile(sharp, 95)), 1e-6)
+    # Cheap on creases, expensive on flat surface, so the path hugs the wire's edge instead of cutting across.
+    cost = lengths / (0.05 + np.clip(sharp / scale, 0., 1.))
+    graph = coo_matrix((np.r_[cost, cost], (np.r_[edges[:, 0], edges[:, 1]], np.r_[edges[:, 1], edges[:, 0]])),
+                       shape=(len(points),) * 2).tocsr()
+    tree = cKDTree(points)
+    first, last = int(tree.query(start)[1]), int(tree.query(end)[1])
+    distance, before = dijkstra(graph, directed=False, indices=first, return_predecessors=True)
+    if not np.isfinite(distance[last]):
+        return np.empty(0, dtype=np.int64)
+    path = [last]
+    while path[-1] != first and before[path[-1]] >= 0:
+        path.append(int(before[path[-1]]))
+    close = cKDTree(points[path]).query(points)[0] < half_width
+    marked = np.flatnonzero(close[patch.faces].sum(axis=1) >= 2)
+    return patch_faces[marked].astype(np.int64)
+
+
 def retainer_spacer_points(points, faces, selected, thickness):
     """Raise the marked surface by `thickness` mm along its normals, fading to zero at the marked border.
 

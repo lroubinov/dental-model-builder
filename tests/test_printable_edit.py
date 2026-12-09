@@ -850,3 +850,22 @@ def test_retainer_spacer_raises_the_marked_patch_and_keeps_its_border():
     assert 0.2 < moved.max() <= 0.31
     radial = np.linalg.norm(points, axis=1) - np.linalg.norm(sphere.vertices, axis=1)
     assert radial[border].max() > 0.2 and radial.min() >= -1e-9
+
+
+def test_trace_retainer_path_follows_a_faint_strap_between_two_clicks():
+    from dental_model_builder.printable_edit import trace_retainer_path
+
+    grid = 120
+    xs = np.linspace(0, 30, grid)
+    ys = np.linspace(0, 12, 60)
+    xx, yy = np.meshgrid(xs, ys)
+    strap = (np.abs(yy - 6 - 0.2 * np.sin(xx / 4)) < 0.5) * 0.15
+    surface = np.column_stack([xx.ravel(), yy.ravel(), strap.ravel()])
+    index = np.arange(len(surface)).reshape(60, grid)
+    quads = np.column_stack([index[:-1, :-1].ravel(), index[:-1, 1:].ravel(), index[1:, 1:].ravel(), index[1:, :-1].ravel()])
+    faces = np.vstack([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])
+    found = trace_retainer_path(surface, faces, [3, 6, 0.1], [27, 6, 0.1])
+    assert len(found) > 100
+    centers = surface[faces[found]].mean(axis=1)
+    assert np.abs(centers[:, 1] - 6).max() < 2.5
+    assert centers[:, 0].min() < 5 and centers[:, 0].max() > 25

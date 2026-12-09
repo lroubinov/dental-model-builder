@@ -1417,6 +1417,13 @@ class MainWindow(QMainWindow):
         self.brush_button.clicked.connect(
             lambda checked: self._set_edit_tool("brush" if checked else None)
         )
+        self.trace_button = mesh_tool_button("Trace retainer", "trace")
+        self.trace_button.setToolTip("מעקב אחר חוט קיבוע: לחץ נקודה על החוט ואז נקודות נוספות לאורכו. הכלי מסמן באדום את הרצועה בין הנקודות.")
+        self.trace_button.setCheckable(True)
+        self.trace_button.clicked.connect(self._toggle_trace_retainer)
+        self._trace_armed = False
+        self._trace_last = None
+        self._trace_press = None
         self.lasso_button = mesh_tool_button("Lasso", "lasso")
         self.lasso_button.setToolTip("סימון אזור לפי נקודות")
         self.lasso_button.setCheckable(True)
@@ -1686,7 +1693,7 @@ class MainWindow(QMainWindow):
         placement_layout.addWidget(self.tooth_placement_cancel)
         self.tooth_placement_strip.hide()
         preview_layout.addWidget(self.tooth_placement_strip)
-        tools(self.brush_button, self.lasso_button, self.cancel_selection_button)
+        tools(self.brush_button, self.lasso_button, self.trace_button, self.cancel_selection_button)
         self.lasso_depth_mode = QComboBox()
         self.lasso_depth_mode.addItem("Local depth", "local")
         self.lasso_depth_mode.addItem("Visible only", "visible")
@@ -2062,7 +2069,7 @@ class MainWindow(QMainWindow):
 
     TOOL_SHORTCUTS = {
         "brush_button": "B", "lasso_button": "L", "smooth_selection_button": "S", "add_volume_button": "A",
-        "fill_hole_button": "F", "delete_only_button": "Delete", "retainer_spacer_button": "R",
+        "fill_hole_button": "F", "trace_button": "T", "delete_only_button": "Delete", "retainer_spacer_button": "R",
         "cancel_selection_button": "Escape",
     }
 
@@ -4761,13 +4768,14 @@ class MainWindow(QMainWindow):
         source = self.current_stage_name == "Loaded scan" and self.source_mesh is not None
         editing = not self.busy and not self._rebuilding_current()
         for button in (
-            self.brush_button, self.lasso_button, self.cancel_selection_button,
+            self.brush_button, self.lasso_button, self.trace_button, self.cancel_selection_button,
             self.undo_edit_button, self.redo_edit_button, self.reset_edit_button,
         ):
             button.setEnabled(editing and (editable_model or source))
         if standing:
             self.brush_button.setEnabled(False)
             self.lasso_button.setEnabled(False)
+            self.trace_button.setEnabled(False)
             self.cancel_selection_button.setEnabled(False)
             self.undo_edit_button.setEnabled(editing and bool(self.printable_undo))
             self.redo_edit_button.setEnabled(editing and bool(self.printable_redo))
@@ -4932,6 +4940,9 @@ class MainWindow(QMainWindow):
             self.lasso_button.setChecked(False)
             self.shift_hint.hide()
             return
+        self._trace_armed = False
+        self._trace_last = None
+        self.trace_button.setChecked(False)
         previous_tool = self.edit_tool
         if previous_tool == "brush" and tool != "brush":
             self._clear_pending_selection()
@@ -5338,6 +5349,15 @@ class MainWindow(QMainWindow):
                 self.last_brush_stroke_point = None
                 return True
 
+            if self._trace_armed and not shift_down and event.button() == Qt.MouseButton.LeftButton:
+                if event_type == QEvent.Type.MouseButtonPress:
+                    self._trace_press = event.position()
+                elif event_type == QEvent.Type.MouseButtonRelease and self._trace_press is not None:
+                    moved = (event.position() - self._trace_press).manhattanLength()
+                    self._trace_press = None
+                    if moved < 5:
+                        self._trace_click(event)
+                return super().eventFilter(watched, event)
             brush_button = None
             if shift_down:
                 if event_type in {
@@ -5418,6 +5438,37 @@ class MainWindow(QMainWindow):
                 f"Lasso: נבחרו {len(self.lasso_screen_points)} נקודות; Double-click לסגירה."
             )
         return True
+
+    def _toggle_trace_retainer(self, checked):
+        if not checked:
+            self._set_edit_tool(None)
+            return
+        self._set_edit_tool("brush")
+        if self.edit_tool != "brush":
+            self.trace_button.setChecked(False)
+            return
+        self._trace_armed = True
+        self._trace_last = None
+        self.trace_button.setChecked(True)
+        self.cleanup_status.setText("מעקב קיבוע: לחץ על נקודה בתחילת החוט, ואז על נקודות נוספות לאורכו.")
+
+    def _trace_click(self, event):
+        from .printable_edit import trace_retainer_path
+
+        picked = self._pick_display_point(self._event_to_display(event.position()))
+        if picked is None or self.edit_vertices is None:
+            return
+        point = trimesh.transform_points([picked], np.linalg.inv(self._rotation_transform()))[0]
+        if self._trace_last is None:
+            self._trace_last = point
+            self.cleanup_status.setText("נקודה ראשונה נקבעה. לחץ על נקודה נוספת לאורך החוט.")
+            return
+        faces = trace_retainer_path(self.edit_vertices, self.edit_faces, self._trace_last, point)
+        self._trace_last = point
+        if not len(faces):
+            self.cleanup_status.setText("לא נמצא מסלול בין הנקודות. נסה נקודות קרובות יותר.")
+            return
+        self._mark_faces(faces, "Trace")
 
     def _paint_brush_dab(self, point, button):
         selected = self._brush_face_ids(point, previous=self.last_brush_stroke_point)
