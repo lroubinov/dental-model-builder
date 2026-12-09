@@ -218,3 +218,35 @@ def test_add_tooth_is_available_on_opened_printable_stl_without_recognition(tmp_
         attached = attach_crown(slab, tooth)
         assert attached.is_volume and attached.body_count == 1 and attached.metadata["attached_crowns"]
     window.close()
+
+
+def test_main_panels_dock_to_any_edge_and_are_remembered(tmp_path, monkeypatch):
+    from PySide6.QtCore import Qt as QtCore
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
+    monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    ini = str(tmp_path / "docks.ini")
+    monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(ini, QSettings.Format.IniFormat))
+    monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    window.show()
+    area = QtCore.DockWidgetArea
+    assert window.dockWidgetArea(window.mesh_tools_strip) == area.RightDockWidgetArea
+    assert window.dockWidgetArea(window._settings_dock) == area.LeftDockWidgetArea
+    # Delete, Delete & fill and Fill are no longer permanent tools.
+    for button in (window.delete_only_button, window.apply_lasso_button, window.fill_hole_button):
+        assert not window._tools_scroll.isAncestorOf(button)
+    window.addDockWidget(area.TopDockWidgetArea, window.mesh_tools_strip)
+    window.addDockWidget(area.RightDockWidgetArea, window._settings_dock)
+    app.processEvents()
+    assert window._tools_layout.direction() == gui.QBoxLayout.Direction.LeftToRight
+    window.pending_face_mask = None
+    window._update_selection_dock(False)
+    window.close()
+    reopened = gui.MainWindow()
+    reopened.watch_timer.stop()
+    assert reopened.dockWidgetArea(reopened.mesh_tools_strip) == area.TopDockWidgetArea
+    assert reopened.dockWidgetArea(reopened._settings_dock) == area.RightDockWidgetArea
+    reopened.close()

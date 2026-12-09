@@ -21,7 +21,7 @@ from tempfile import TemporaryDirectory, mkdtemp
 import numpy as np
 import pyvista as pv
 import trimesh
-from PySide6.QtCore import QEvent, QItemSelectionModel, QLibraryInfo, QLockFile, QObject, QPoint, QPointF, QRect, QSettings, QSignalBlocker, QThread, QTimer, QTranslator, Qt, QUrl, Signal, Slot
+from PySide6.QtCore import QEvent, QItemSelectionModel, QLibraryInfo, QLockFile, QObject, QPoint, QPointF, QRect, QSettings, QSize, QSignalBlocker, QThread, QTimer, QTranslator, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QBrush, QCloseEvent, QColor, QDesktopServices, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
@@ -48,6 +48,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QBoxLayout,
     QSizePolicy,
     QSlider,
     QSpinBox,
@@ -944,10 +945,6 @@ class MainWindow(QMainWindow):
         self.reference_grid_action.setChecked(True)
         self.reference_grid_action.toggled.connect(self._toggle_reference_grid)
 
-        root = QSplitter()
-        root.setChildrenCollapsible(False)
-        self.setCentralWidget(root)
-
         panel = QFrame()
         self._left_panel = panel
         panel.setObjectName("controlCard")
@@ -1613,7 +1610,8 @@ class MainWindow(QMainWindow):
         self.shift_hint.setWordWrap(True)
         option_row.addWidget(self.shift_hint, 1)
         option_row.addStretch()
-        tools(self.apply_lasso_button, self.delete_only_button, self.fill_hole_button, self.remove_islands_button)
+        # Delete, Delete & fill and Fill appear in their own panel only while an area is marked.
+        tools(self.remove_islands_button)
         self.add_tooth_button = mesh_tool_button("Add tooth", "tooth_add")
         self.add_tooth_button.clicked.connect(self._start_tooth_insert)
         self.remove_tooth_button = mesh_tool_button("Remove added tooth", "tooth_remove")
@@ -1696,8 +1694,12 @@ class MainWindow(QMainWindow):
         viewport_row.setContentsMargins(0, 0, 0, 0)
         viewport_row.setSpacing(0)
         viewport_row.addWidget(self.plotter.interactor, 1)
-        self.mesh_tools_strip = tools_scroll
-        viewport_row.addWidget(self.mesh_tools_strip)
+        self._tools_scroll = tools_scroll
+        self._tools_layout = tools_layout
+        self.mesh_tools_strip = QDockWidget("⠿", self)
+        self.mesh_tools_strip.setObjectName("mesh_tools_dock")
+        self.mesh_tools_strip.setWidget(tools_scroll)
+        self.mesh_tools_strip.setToolTip(self._t("Mesh tools / כלי עריכה"))
         preview_layout.addLayout(viewport_row, 1)
         self.view_cube = ViewCube(self.plotter, self._home_camera)
         self.cleanup_status.setWordWrap(True)
@@ -1724,8 +1726,16 @@ class MainWindow(QMainWindow):
         self.engraving_side.currentIndexChanged.connect(self._schedule_engraving_preview)
         self.engraving_autofit.toggled.connect(self._schedule_engraving_preview)
 
-        root.addWidget(panel)
-        root.addWidget(preview)
+        self.setCentralWidget(preview)
+        self._settings_dock = QDockWidget(self._t("Settings / הגדרות"), self)
+        self._settings_dock.setObjectName("settings_dock")
+        self._settings_dock.setWidget(panel)
+        self._settings_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
+        self._register_dock(self._settings_dock, Qt.DockWidgetArea.LeftDockWidgetArea)
+        self.resizeDocks([self._settings_dock], [330], Qt.Orientation.Horizontal)
+        self._register_dock(self.mesh_tools_strip, Qt.DockWidgetArea.RightDockWidgetArea, on_area=self._tools_dock_area_changed)
+        view_menu.addAction(self._settings_dock.toggleViewAction())
+        view_menu.addAction("Reset panel layout / איפוס מיקום החלוניות", self._reset_panel_layout)
         tools_action = view_menu.addAction("Mesh tools / כלי עריכה")
         tools_action.setCheckable(True)
         tools_action.setChecked(self.settings_store.value("mesh_tools_visible", True, type=bool))
@@ -1758,8 +1768,6 @@ class MainWindow(QMainWindow):
             }
         """)
         self.reference_dock.hide()
-        root.setStretchFactor(1, 1)
-        root.setSizes([310, 815])
         self.setStatusBar(QStatusBar())
         self.statusBar().showMessage("Open an STL scan to begin")
         self._collect_language_labels(panel)
@@ -2106,6 +2114,79 @@ class MainWindow(QMainWindow):
         if getattr(self, "reference_dock", None) is not None:
             QTimer.singleShot(0, self, self._align_side_panels)
 
+    DOCK_AREAS = (Qt.DockWidgetArea.LeftDockWidgetArea, Qt.DockWidgetArea.RightDockWidgetArea,
+                  Qt.DockWidgetArea.TopDockWidgetArea, Qt.DockWidgetArea.BottomDockWidgetArea)
+
+    def _register_dock(self, dock, default_area, *, on_area=None):
+        """Make a panel dock to any edge (or float), and remember where it was left, as Photoshop does."""
+        if dock.allowedAreas() == Qt.DockWidgetArea.NoDockWidgetArea or dock.allowedAreas() == Qt.DockWidgetArea.AllDockWidgetAreas:
+            dock.setAllowedAreas(Qt.DockWidgetArea.AllDockWidgetAreas)
+        dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable | QDockWidget.DockWidgetFeature.DockWidgetFloatable
+                         | (QDockWidget.DockWidgetFeature.DockWidgetClosable if dock.objectName() != "mesh_tools_dock" else QDockWidget.DockWidgetFeature(0)))
+        store = self.settings_store
+        name = dock.objectName()
+        area = default_area
+        try:
+            saved = int(store.value(f"docks/{name}/area", int(default_area.value)))
+            candidate = Qt.DockWidgetArea(saved)
+            if candidate in self.DOCK_AREAS and candidate & dock.allowedAreas():
+                area = candidate
+        except (TypeError, ValueError):
+            pass
+        self.addDockWidget(area, dock)
+        if on_area is not None:
+            on_area(area)
+            dock.dockLocationChanged.connect(on_area)
+        if str(store.value(f"docks/{name}/floating", False)).lower() in {"true", "1"}:
+            geometry = store.value(f"docks/{name}/geometry")
+            dock.setFloating(True)
+            if geometry is not None:
+                dock.restoreGeometry(geometry)
+        dock.dockLocationChanged.connect(lambda *_a, d=dock: QTimer.singleShot(0, d, lambda: self._save_dock(d)))
+        dock.topLevelChanged.connect(lambda *_a, d=dock: QTimer.singleShot(0, d, lambda: self._save_dock(d)))
+        self._registered_docks = getattr(self, "_registered_docks", [])
+        self._registered_docks.append(dock)
+
+    def _save_dock(self, dock):
+        store = self.settings_store
+        name = dock.objectName()
+        area = self.dockWidgetArea(dock)
+        if area in self.DOCK_AREAS:
+            store.setValue(f"docks/{name}/area", int(area.value))
+        store.setValue(f"docks/{name}/floating", dock.isFloating())
+        if dock.isFloating():
+            store.setValue(f"docks/{name}/geometry", dock.saveGeometry())
+
+    def _reset_panel_layout(self):
+        self.settings_store.remove("docks")
+        for dock, area in ((self._settings_dock, Qt.DockWidgetArea.LeftDockWidgetArea),
+                           (self.mesh_tools_strip, Qt.DockWidgetArea.RightDockWidgetArea),
+                           (getattr(self, "_selection_dock", None), Qt.DockWidgetArea.RightDockWidgetArea)):
+            if dock is None:
+                continue
+            dock.setFloating(False)
+            self.addDockWidget(area, dock)
+            dock.show()
+        self.resizeDocks([self._settings_dock], [330], Qt.Orientation.Horizontal)
+
+    def _tools_dock_area_changed(self, area):
+        """Lay the tool buttons in a column on the sides and in a row along the top or bottom."""
+        horizontal = area in (Qt.DockWidgetArea.TopDockWidgetArea, Qt.DockWidgetArea.BottomDockWidgetArea)
+        scroll = self._tools_scroll
+        self._tools_layout.setDirection(QBoxLayout.Direction.LeftToRight if horizontal else QBoxLayout.Direction.TopToBottom)
+        if horizontal:
+            scroll.setMinimumWidth(0)
+            scroll.setMaximumWidth(16777215)
+            scroll.setFixedHeight(42)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        else:
+            scroll.setMinimumHeight(0)
+            scroll.setMaximumHeight(16777215)
+            scroll.setFixedWidth(42)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
     SNAP_DISTANCE = 28
 
     def _snap_panel_to_viewport_edges(self, panel):
@@ -2170,12 +2251,9 @@ class MainWindow(QMainWindow):
         viewport = self.plotter.interactor
         bounds = QRect(viewport.mapToGlobal(QPoint()), viewport.size())
         strip = self.mesh_tools_strip
-        if not strip.isVisible():
-            return bounds, True, bounds.right() + 1
-        strip_bounds = QRect(strip.mapToGlobal(QPoint()), strip.size())
-        on_right = strip_bounds.center().x() >= bounds.center().x()
-        edge = strip_bounds.left() if on_right else strip_bounds.right() + 1
-        return bounds, on_right, edge
+        if strip.isVisible() and not strip.isFloating() and self.dockWidgetArea(strip) == Qt.DockWidgetArea.LeftDockWidgetArea:
+            return bounds, False, bounds.left()
+        return bounds, True, bounds.right() + 1
 
     def _align_side_panels(self):
         if not self.isVisible():
@@ -3977,6 +4055,8 @@ class MainWindow(QMainWindow):
         self.settings_store.setValue("allow_thinner_wall", self.allow_thinner_wall.isChecked())
         self.settings_store.setValue("show_process_preview", self.show_process_preview.isChecked())
         self.settings_store.setValue("mesh_tools_visible", not self.mesh_tools_strip.isHidden())
+        for dock in getattr(self, "_registered_docks", []):
+            self._save_dock(dock)
         self.watch_timer.stop()
         self.report_retention_timer.stop()
         self.engraving_preview_timer.stop()
@@ -5816,49 +5896,44 @@ class MainWindow(QMainWindow):
             self.plotter.render()
 
     def _update_selection_dock(self, has_selection: bool) -> None:
-        """Show Delete, Delete & Fill and Fill beside the viewport while an area is marked."""
+        """Show Delete, Delete & Fill and Fill as icons in a movable panel while an area is marked."""
         dock = getattr(self, "_selection_dock", None)
         if dock is None:
             if not has_selection:
                 return
-            dock = QDockWidget("Selection / סימון", self)
+            dock = QDockWidget("⠿", self)
             dock.setObjectName("selection_actions_dock")
-            dock.setAllowedAreas(Qt.DockWidgetArea.AllDockWidgetAreas)
             body = QWidget(dock)
-            row = QHBoxLayout(body)
-            row.setContentsMargins(6, 4, 6, 4)
+            column = QVBoxLayout(body)
+            column.setContentsMargins(3, 3, 3, 3)
+            column.setSpacing(3)
             self._selection_count = QLabel()
-            row.addWidget(self._selection_count)
+            self._selection_count.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._selection_count.setToolTip("מספר המשולשים המסומנים")
+            column.addWidget(self._selection_count)
             self._selection_buttons = {}
-            for key, text, tip, handler in (
-                ("delete", "Delete", "מוחק רק את המשולשים שסומנו, בלי למלא את הפתח.",
+            for key, source, tip, handler in (
+                ("delete", self.delete_only_button, "Delete / מחיקה: מוחק רק את המשולשים שסומנו, בלי למלא את הפתח.",
                  lambda: self._delete_marked_faces(delete_only=True)),
-                ("delete_fill", "Delete && Fill", "מוחק את האזור המסומן וממלא את הפתח שנוצר.",
+                ("delete_fill", self.apply_lasso_button, "Delete & Fill / מחיקה ומילוי: מוחק את האזור המסומן וממלא את הפתח שנוצר.",
                  lambda: self._delete_marked_faces()),
-                ("fill", "Fill", "מאתר פתחים ברשת ופותח את בחירת הפתחים למילוי.",
+                ("fill", self.fill_hole_button, "Fill / מילוי: מאתר פתחים ברשת ופותח את בחירת הפתחים למילוי.",
                  lambda: self._find_and_fill_hole()),
             ):
-                button = QPushButton(text, body)
+                button = QToolButton(body)
+                button.setObjectName("mesh_tool")
+                button.setIcon(source.icon())
+                button.setIconSize(source.iconSize())
+                button.setFixedSize(source.size() if source.size().isValid() and source.width() > 0 else QSize(30, 30))
                 button.setToolTip(tip)
+                button.setAccessibleName(tip.split(":")[0])
                 button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                 button.clicked.connect(lambda _checked=False, run=handler: run())
-                row.addWidget(button)
+                column.addWidget(button, 0, Qt.AlignmentFlag.AlignHCenter)
                 self._selection_buttons[key] = button
+            column.addStretch(1)
             dock.setWidget(body)
-            dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable
-                             | QDockWidget.DockWidgetFeature.DockWidgetFloatable)
-            saved = self.settings_store.value("panels/selection_actions_dock/area")
-            try:
-                area = Qt.DockWidgetArea(int(saved)) if saved is not None else Qt.DockWidgetArea.BottomDockWidgetArea
-            except (TypeError, ValueError):
-                area = Qt.DockWidgetArea.BottomDockWidgetArea
-            if area not in (Qt.DockWidgetArea.LeftDockWidgetArea, Qt.DockWidgetArea.RightDockWidgetArea,
-                            Qt.DockWidgetArea.TopDockWidgetArea, Qt.DockWidgetArea.BottomDockWidgetArea):
-                area = Qt.DockWidgetArea.BottomDockWidgetArea
-            self.addDockWidget(area, dock)
-            dock.dockLocationChanged.connect(
-                lambda new_area: self.settings_store.setValue("panels/selection_actions_dock/area", int(new_area.value))
-                if new_area != Qt.DockWidgetArea.NoDockWidgetArea else None)
+            self._register_dock(dock, Qt.DockWidgetArea.RightDockWidgetArea)
             self._selection_dock = dock
         if has_selection:
             count = int(np.count_nonzero(self.pending_face_mask)) if self.pending_face_mask is not None else 0
