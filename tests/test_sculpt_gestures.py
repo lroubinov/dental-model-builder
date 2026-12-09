@@ -186,3 +186,35 @@ def test_panel_snaps_to_edges_and_remembers_position(tmp_path, monkeypatch):
     window._restore_panel_position(panel)
     assert panel.frameGeometry().topLeft() == frame.topLeft()
     window.close()
+
+
+def test_add_tooth_is_available_on_opened_printable_stl_without_recognition(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from dental_model_builder.tooth_library import attach_crown, load_crown, position_crown
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
+    monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(str(tmp_path / "tooth.ini"), QSettings.Format.IniFormat))
+    monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    slab = trimesh.creation.box(extents=(40, 20, 12))
+    slab.apply_translation([0, 0, 6])
+    slab = slab.subdivide().subdivide()
+    slab.metadata["model_type"] = "Full Base"
+    window.pending_source_path = Path("opened_printable.stl")
+    window._on_load_complete(slab, gui._model_preview(slab), gui.MeshReport.from_mesh(slab))
+    window._update_edit_controls()
+    assert window.current_stage_name == "Printable model"
+    assert not slab.metadata.get("color_crown_cells") and not slab.metadata.get("engraving_tooth_columns")
+    assert window.add_tooth_button.isEnabled()
+    library = Path(__file__).resolve().parents[1] / "Tooth Library STL"
+    paths = sorted(library.glob("*/*.stl"))
+    if paths:
+        crown = load_crown(paths[0])
+        tooth = position_crown(crown, [[-6, 0, 12], [6, 0, 12], [0, 0, 11.5]], 1.0, (0, 0, 0), (0, 0, 0))
+        attached = attach_crown(slab, tooth)
+        assert attached.is_volume and attached.body_count == 1 and attached.metadata["attached_crowns"]
+    window.close()

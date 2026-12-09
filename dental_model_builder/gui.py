@@ -77,6 +77,7 @@ from .batch import (
     stage_engraving_draft,
 )
 from .brush import brush_patch, lasso_surface_locator, triangle_neighbors, visible_face_ids
+from . import mesh_formats
 from .catalog import Catalog, copy_legacy_catalog, data_root, filter_models, legacy_data_root, repair_isolated_stl_edge, scan_details, validate_final_stl
 from .diagnostics import format_recognition_triangles, recognition_triangle_count, recognition_triangle_counts
 from .engraving import (engrave_name, engraving_geometry, freehand_preview, hits_tooth_columns,
@@ -2603,7 +2604,8 @@ class MainWindow(QMainWindow):
                 model = self._show_catalog(reference=True)
                 path = BytesIO(self.catalog.read_stl(model)) if model else None
             else:
-                path, _ = QFileDialog.getOpenFileName(self, self._t('Add reference model'), "", "STL (*.stl)")
+                path, _ = QFileDialog.getOpenFileName(self, self._t('Add reference model'), "", mesh_formats.IMPORT_FILTER)
+                path = self._convert_import(path) if path else None
             if not path:
                 return
             mesh = added if source == choices[0] else load_scan_for_comparison(path)
@@ -4217,6 +4219,17 @@ class MainWindow(QMainWindow):
         self.drag_engraving.setEnabled(printable and not self.busy)
         available_printable = self.result.stages.get("Printable model") if self.result is not None else None
         self.add_tooth_button.setEnabled(editing and (printable or source))
+        # Adding a tooth needs a closed model. It does not need tooth-recognition data,
+        # so an opened printable STL qualifies. Say why it is unavailable when it is not.
+        if standing:
+            add_tooth_reason = "אי אפשר להוסיף שן למודל בעמידה."
+        elif editable_model and not printable:
+            add_tooth_reason = "הוספת שן דורשת מודל סגור ואטום. סגור קודם את הפתחים עם Find & fill hole."
+        else:
+            add_tooth_reason = ""
+        self.add_tooth_button.setToolTip(
+            add_tooth_reason or "הוספת שן מהספרייה. לא נדרשים נתוני זיהוי שיניים, מספיק מודל סגור."
+        )
         self.print_support_button.setEnabled(editing and (printable or source) and self._support_dialog is None)
         self.remove_tooth_button.setEnabled(bool(editing and (printable or source) and available_printable is not None
                                                and any(available_printable.metadata.get("crown_overlaps", ()))))
@@ -6977,9 +6990,12 @@ class MainWindow(QMainWindow):
             return
         start = str(self.source_path.parent) if self.source_path else ""
         path, _ = QFileDialog.getOpenFileName(
-            self, "Open dental scan", start, "STL meshes (*.stl)"
+            self, "Open dental scan", start, mesh_formats.IMPORT_FILTER
         )
         if not path:
+            return
+        path = self._convert_import(path)
+        if path is None:
             return
         self._confirm_document_change(lambda: self.load_scan(path))
 
@@ -6988,9 +7004,21 @@ class MainWindow(QMainWindow):
         if self.busy:
             return
         start = str(self.source_path.parent) if self.source_path else ""
-        path, _ = QFileDialog.getOpenFileName(self, "Open printable STL for editing", start, "STL meshes (*.stl)")
+        path, _ = QFileDialog.getOpenFileName(self, "Open printable STL for editing", start, mesh_formats.IMPORT_FILTER)
+        path = self._convert_import(path) if path else None
         if path:
             self._confirm_document_change(lambda: self.load_scan(path, prepared=True))
+
+    def _convert_import(self, path):
+        """Convert an OBJ or PLY file to a cached STL. Returns None after showing why it could not be read."""
+        try:
+            converted = mesh_formats.ensure_stl(path)
+        except (mesh_formats.MeshFormatError, OSError) as error:
+            QMessageBox.warning(self, self._t('Could not open scan'), str(error))
+            return None
+        if str(converted) != str(path):
+            self.statusBar().showMessage(self._t(mesh_formats.IGNORED_NOTE), 9000)
+        return str(converted)
 
     def load_scan(
         self, path: str, *, batch_review: tuple[BatchRun, BatchItem] | None = None, review_source=False,
@@ -7046,20 +7074,24 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def open_batch_files(self) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(self, "Select STL files for batch", "", "STL meshes (*.stl)")
+        paths, _ = QFileDialog.getOpenFileNames(self, "Select STL files for batch", "", mesh_formats.IMPORT_FILTER)
         if paths:
-            self.start_batch(paths)
+            converted = [self._convert_import(path) for path in paths]
+            if all(converted):
+                self.start_batch(converted)
 
     @Slot()
     def open_batch_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Select folder with STL scans")
         if not folder:
             return
-        paths = sorted(path for path in Path(folder).iterdir() if path.is_file() and path.suffix.lower() == ".stl")
+        paths = sorted(path for path in Path(folder).iterdir() if path.is_file() and mesh_formats.is_importable(path))
         if not paths:
             QMessageBox.information(self, self._t('Batch'), self._t('There are no STL files in that folder.'))
             return
-        self.start_batch(paths)
+        converted = [self._convert_import(path) for path in paths]
+        if all(converted):
+            self.start_batch([Path(path) for path in converted])
 
     def start_batch(self, paths, *, destination=None, settings=None, watch_root=None, watch_jobs=None, resume=None) -> None:
         if self.busy or self.batch_thread is not None:
@@ -10241,15 +10273,15 @@ class MainWindow(QMainWindow):
         if self.active_batch_review:
             run, _ = self.active_batch_review
             start = str((run.export_directory or run.folder.parent) / stem)
-        path, _ = QFileDialog.getSaveFileName(self, "Export printable model", start, "STL meshes (*.stl)")
+        path, _ = QFileDialog.getSaveFileName(self, "Export printable model", start, mesh_formats.EXPORT_FILTER)
         if not path:
             return
         destination = Path(path)
-        if destination.suffix.lower() != ".stl":
+        if destination.suffix.lower() not in {".stl", ".obj", ".ply"}:
             destination = destination.with_suffix(".stl")
         try:
-            destination.write_bytes(data)
-        except OSError as exc:
+            destination.write_bytes(mesh_formats.convert_stl_bytes(data, destination.suffix))
+        except (OSError, mesh_formats.MeshFormatError) as exc:
             QMessageBox.critical(self, self._t('Export failed'), str(exc))
             return
         self.statusBar().showMessage(f"Exported {destination.name}")
