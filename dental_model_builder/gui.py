@@ -712,6 +712,7 @@ class MainWindow(QMainWindow):
         self.worker_thread: QThread | None = None
         self.worker: BuildWorker | None = None
         self._tool_after_build = None
+        self._tool_after_load = None
         self.batch_thread: QThread | None = None
         self.batch_worker: BatchWorker | None = None
         self.batch_result: BatchRun | None = None
@@ -4257,6 +4258,19 @@ class MainWindow(QMainWindow):
             current = self.result.stages.get("Printable model") if self.result is not None else None
             if current is not None:
                 self._choose_stage("Printable model")
+            elif (build and self.worker_thread is None and self.source_path is not None
+                  and getattr(self, "source_mesh", None) is not None and self.source_mesh.is_volume
+                  and self.source_mesh.body_count == 1):
+                # A closed single volume is already a finished model. Open it as one instead of
+                # running tooth recognition and the whole build on it.
+                path = self.source_path
+
+                def open_as_model():
+                    self._tool_after_load = (path, action)
+                    self.load_scan(str(path), prepared=True)
+
+                self._confirm_document_change(open_as_model)
+                return None
             elif build and self.worker_thread is None:
                 self.create_model()
                 if self.worker_thread is not None:
@@ -8684,6 +8698,9 @@ class MainWindow(QMainWindow):
             ), archive=False)
             if pending and mesh.metadata.get("catalog_model_id") == pending[0]:
                 QTimer.singleShot(0, lambda: self._add_catalog_partner(pending))
+            after_load, self._tool_after_load = self._tool_after_load, None
+            if after_load is not None and after_load[0] == path and self._printable_target() is not None:
+                QTimer.singleShot(0, self, after_load[1])
             return
         self.source_path = path
         self._load_engraving_name()
@@ -8718,6 +8735,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _on_load_failed(self, error: str) -> None:
+        self._tool_after_load = None
         self._opening_catalog_document = False
         self._pending_workspace_pair = None
         if self.pending_batch_review is not None and self.pending_batch_review[1].error:

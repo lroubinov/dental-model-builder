@@ -273,3 +273,31 @@ def test_model_browser_and_toolbars_dock_to_every_edge(tmp_path, monkeypatch):
     assert window.toolBarArea(window._header_bar) == QtCore.ToolBarArea.TopToolBarArea
     assert window.mesh_tools_strip.geometry().top() >= window._header_bar.geometry().bottom()
     window.close()
+
+
+def test_add_tooth_on_closed_scan_opens_it_as_a_model_without_recognition(tmp_path, monkeypatch):
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
+    monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(str(tmp_path / "t2.ini"), QSettings.Format.IniFormat))
+    monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    slab = trimesh.creation.box(extents=(40, 20, 12))
+    slab.apply_translation([0, 0, 6])
+    path = tmp_path / "finished.stl"
+    slab.export(path)
+    window.pending_source_path = path
+    window._on_load_complete(slab, gui._model_preview(slab), None)  # a raw load: stage "Loaded scan"
+    window.create_model = Mock()
+    loaded = []
+    monkeypatch.setattr(window, "load_scan", lambda p, **kw: loaded.append((p, kw)))
+    monkeypatch.setattr(window, "_confirm_document_change", lambda action: action())
+    assert window._loaded_scan_editable()
+    assert window._printable_for_tool(lambda: None) is None
+    window.create_model.assert_not_called()
+    assert loaded and loaded[0][1] == {"prepared": True} and window._tool_after_load is not None
+    window.close()
