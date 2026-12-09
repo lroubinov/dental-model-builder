@@ -73,7 +73,7 @@ from .pipeline import (
 )
 from .batch import (
     BatchItem, BatchRun, StageTimes, copy_unique, legacy_reports_folder, prepare_batch, remove_old_batch_reports, reports_folder, saved_batches,
-    delete_saved_batch, discard_engraving_base, save_batch_summary, save_engraving_base, save_failure_preview,
+    delete_saved_batch, discard_engraving_base, merge_batches, save_batch_summary, save_engraving_base, save_failure_preview,
     stage_engraving_draft,
 )
 from .brush import brush_patch, lasso_surface_locator, triangle_neighbors, visible_face_ids
@@ -7191,7 +7191,7 @@ class MainWindow(QMainWindow):
         table = QTableWidget(len(entries), 7)
         table.setHorizontalHeaderLabels([self._t(text) for text in ("Batch date", "First scan", "Models", "Ready", "Review", "Failed", "Exported")])
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         table.verticalHeader().hide()
         header = table.horizontalHeader()
@@ -7216,6 +7216,10 @@ class MainWindow(QMainWindow):
         buttons = QHBoxLayout()
         delete = QPushButton(self._t('Delete Batch…'))
         buttons.addWidget(delete)
+        merge = QPushButton("Merge selected Batches… / איחוד ריצות")
+        merge.setToolTip("בחר שתי ריצות או יותר (Ctrl או Shift) כדי לאחד אותן לריצה אחת. הריצות המקוריות לא משתנות.")
+        buttons.addWidget(merge)
+        merged_report = None
         from_file = QPushButton(self._t('Open from file…'))
         buttons.addWidget(from_file)
         pending_report = None
@@ -7241,9 +7245,37 @@ class MainWindow(QMainWindow):
         open_batch.clicked.connect(dialog.accept)
         table.cellDoubleClicked.connect(dialog.accept)
 
+        def selected_rows():
+            return sorted({index.row() for index in table.selectionModel().selectedRows()
+                           if 0 <= index.row() < len(entries) and not table.isRowHidden(index.row())})
+
+        def merge_selection():
+            nonlocal merged_report
+            rows = selected_rows()
+            if len(rows) < 2:
+                return
+            models = sum(len(entries[row][2].items) for row in rows)
+            answer = QMessageBox.question(
+                dialog, self._t('Merge Batches'),
+                f"Merge {len(rows)} Batches ({models} models) into one new Batch?\n\n"
+                "Each model keeps its status, notes and links to its files. The original Batches are not changed. "
+                "Files are linked on the same drive, or copied.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                merged = merge_batches([entries[row][2] for row in rows], reports_folder())
+            except (OSError, ValueError, TypeError, RuntimeError) as error:
+                QMessageBox.warning(dialog, self._t('Merge Batches'), str(error))
+                return
+            merged_report = merged.folder / "batch_report.json"
+            dialog.accept()
+
         def update_selection():
             row = table.currentRow()
             selectable = 0 <= row < len(entries) and not table.isRowHidden(row)
+            merge.setEnabled(len(selected_rows()) >= 2)
             open_batch.setEnabled(selectable)
             delete.setEnabled(selectable and entries[row][0].parent.name.startswith("DentalBatch_"))
 
@@ -7268,11 +7300,15 @@ class MainWindow(QMainWindow):
             update_selection()
 
         delete.clicked.connect(delete_selection)
+        merge.clicked.connect(merge_selection)
         search.textChanged.connect(filter_entries)
         table.currentItemChanged.connect(update_selection)
+        table.itemSelectionChanged.connect(update_selection)
         filter_entries("")
         if dialog.exec() and not self.busy and self.batch_thread is None:
-            if pending_report is not None:
+            if merged_report is not None:
+                self._load_saved_batch(merged_report, show=True)
+            elif pending_report is not None:
                 self._load_saved_batch(pending_report, show=True)
             elif table.currentRow() >= 0:
                 report, _, run = entries[table.currentRow()]

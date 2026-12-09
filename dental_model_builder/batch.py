@@ -5,8 +5,9 @@ from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, replace
 import json
 import logging
+import os
 from pathlib import Path
-from shutil import copyfileobj, rmtree
+from shutil import copy2, copyfileobj, rmtree
 from tempfile import NamedTemporaryFile
 from threading import RLock
 from time import perf_counter, time
@@ -45,6 +46,7 @@ class BatchItem:
     engraving_base: str | None = None
     auto_approved: bool = False
     open_edit_draft: bool = False
+    origin_report: str | None = None  # the Batch report this model came from, set when Batches are merged
 
     @property
     def stage_totals(self):
@@ -188,6 +190,8 @@ class BatchRun:
                     text.append(f"Tooth recognition triangles: {format_recognition_triangles(item.completed_recognition_triangles)}")
                 if item.elapsed_seconds is not None:
                     text.append(f"Total: {item.elapsed_seconds:g} s")
+                if item.origin_report:
+                    text.append(f"  Merged from: {item.origin_report}")
                 text.extend(f"  Retry: {outcome}" for outcome in item.diagnostics)
                 text.extend(f"  {step['stage']}: {step['seconds']:g} s" for step in item.steps)
             return "\n".join(text) + "\n"
@@ -248,6 +252,72 @@ class BatchRun:
             count += 1
         self.save_report()
         return count, errors
+
+
+def _link_or_copy(source, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(source, target)  # same volume: no extra disk space, and deleting one Batch keeps the other
+    except OSError:
+        copy2(source, target)
+
+
+def merge_batches(runs, destination_root=None):
+    """Combine saved Batch runs into one new run without changing the originals.
+
+    Every model keeps its status, notes, timings and error. Its prepared STL, failure preview and
+    engraving base are linked or copied into the new folder under a sub-folder named after the original
+    run, and `origin_report` points at the original report so it stays reachable.
+    """
+    runs = list(runs)
+    if len(runs) < 2:
+        raise ValueError("Choose at least two Batch runs to merge.")
+    if len({run.folder.resolve() for run in runs}) != len(runs):
+        raise ValueError("The same Batch was selected more than once.")
+    root = Path(destination_root) if destination_root is not None else reports_folder()
+    folder = root / f"DentalBatch_{uuid4().hex[:16]}"
+    folder.mkdir()
+    try:
+        items = []
+        for run in runs:
+            prefix = Path("from-" + run.folder.name)
+            with run.lock:
+                source_items = list(run.items)
+            for item in source_items:
+                moved = {}
+                for name in ("artifact", "failure_preview", "engraving_base"):
+                    relative = getattr(item, name)
+                    if not relative:
+                        continue
+                    source = (run.folder / relative).resolve()
+                    if not source.is_relative_to(run.folder.resolve()):
+                        raise ValueError("A report points to a file outside its staging folder.")
+                    if source.is_file():
+                        _link_or_copy(source, folder / prefix / relative)
+                        moved[name] = (prefix / relative).as_posix()
+                    else:
+                        moved[name] = None  # the file is gone: keep the status, drop the dead link
+                items.append(replace(
+                    item, **moved, steps=list(item.steps), notes=list(item.notes), diagnostics=list(item.diagnostics),
+                    origin_report=item.origin_report or str(run.folder / "batch_report.json"),
+                ))
+        settings = [run.settings for run in runs if run.settings]
+        directories = {run.export_directory for run in runs if run.export_directory}
+        starts = [run.started_at for run in runs if isinstance(run.started_at, (int, float))]
+        planned = list(dict.fromkeys([item.source for item in items] + [source for run in runs for source in run.pending_sources]))
+        merged = BatchRun(
+            folder, items, settings=settings[0] if settings and all(entry == settings[0] for entry in settings) else None,
+            export_directory=next(iter(directories)) if len(directories) == 1 else None,
+            started_at=min(starts) if starts else time(), planned_sources=planned,
+            elapsed_seconds=(round(sum(run.elapsed_seconds or 0 for run in runs), 3)
+                             if all(run.elapsed_seconds is not None for run in runs) else None),
+        )
+        save_batch_summary(merged)
+        merged.save_report()
+    except BaseException:
+        rmtree(folder, ignore_errors=True)
+        raise
+    return merged
 
 
 def copy_unique(source, destination):
