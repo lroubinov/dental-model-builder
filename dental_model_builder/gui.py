@@ -961,10 +961,10 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(7)
 
-        self.open_button = QPushButton("Open dental scan STL")
+        self.open_button = QPushButton("Open dental scan")
         self.open_button.setObjectName("secondary")
         self.open_button.clicked.connect(self.open_stl)
-        self.open_printable_button = QPushButton("Open printable STL / פתח מודל מוכן")
+        self.open_printable_button = QPushButton("Open printable / פתח מודל מוכן")
         self.open_printable_button.clicked.connect(self.open_printable_stl)
         self.file_label = QLabel("No scan loaded")
         self.file_label.setWordWrap(True)
@@ -9654,7 +9654,19 @@ class MainWindow(QMainWindow):
         dock.setObjectName("tooth_placement_dock")
         dock.installEventFilter(self)
         dock.setProperty("side_attached", False)
+        first_time = self.settings_store.value("docks/tooth_placement_dock/area") is None
         self._register_dock(dock, Qt.DockWidgetArea.RightDockWidgetArea)
+        grip = QLabel("⋯", dock)  # slim drag handle, like the Model Browser, instead of a title bar
+        grip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        grip.setFixedHeight(10)
+        grip.setCursor(Qt.CursorShape.SizeAllCursor)
+        grip.setToolTip(title)
+        dock.setTitleBarWidget(grip)
+        if first_time and not dock.isFloating():
+            # By default float over the viewport instead of stacking in the tools column.
+            dock.setFloating(True)
+            corner = self.plotter.interactor.mapToGlobal(QPoint(24, 24))
+            dock.move(corner)
         dialog = QDialog(dock)
         dialog.setWindowFlags(Qt.WindowType.Widget)
         dock.setWidget(dialog)

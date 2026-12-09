@@ -24,7 +24,7 @@ _english_to_hebrew = {
     "Watch status…": "מצב מעקב…",
     "Resume paused files": "המשך עיבוד קבצים שהושהו",
     "Stop folder watch": "הפסק מעקב",
-    "Open dental scan STL": "פתח סריקת שיניים",
+    "Open dental scan": "פתח סריקת שיניים",
     "Batch results": "תוצאות אצווה",
     "‹ Previous": "‹ הקודם",
     "Next ›": "הבא ›",
