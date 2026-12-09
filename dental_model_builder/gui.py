@@ -5358,7 +5358,7 @@ class MainWindow(QMainWindow):
                 self.last_brush_stroke_point = None
                 return True
 
-            if (self._trace_armed
+            if (self._trace_armed and not shift_down
                     and event_type in {QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease}
                     and event.button() in {Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton}):
                 if event_type == QEvent.Type.MouseButtonPress:
@@ -5465,7 +5465,7 @@ class MainWindow(QMainWindow):
         self._trace_last = None
         self.trace_button.setChecked(True)
         self.shift_hint.setText("1. לחץ על תחילת החוט  ·  2. לחץ נקודות נוספות לאורכו, והרצועה האדומה תתארך  ·  "
-                                "3. קליק ימני או Enter לסיום, ואז בחר עובי")
+                                "3. קליק ימני או Enter לסיום, ואז הרחבה ועובי  ·  Shift = מברשת")
         self.shift_hint.show()
         self.trace_done_button.show()
         self.cleanup_status.setText("מעקב קיבוע: לחץ על נקודה בתחילת החוט, ואז על נקודות נוספות לאורכו.")
@@ -5483,8 +5483,55 @@ class MainWindow(QMainWindow):
         if not marked:
             self.cleanup_status.setText("לא סומן חוט. לחץ Trace retainer ונסה שוב.")
             return
-        self.cleanup_status.setText("החוט מסומן באדום. בחר עובי להוספת נפח, או בטל כדי לתקן את הסימון עם Brush.")
-        self._add_retainer_spacer()
+        self.cleanup_status.setText("החוט מסומן באדום. הרחב את האזור על משטח השיניים, ואז בחר עובי.")
+        if self._widen_marked_area():
+            self._add_retainer_spacer()
+
+    def _widen_marked_area(self):
+        """Slider that grows the marked wire over the tooth surface only (stops at gaps and the gum crease)."""
+        from .printable_edit import widen_marked_faces
+
+        if self.pending_face_mask is None or self.edit_faces is None:
+            return True
+        base = self.pending_face_mask.copy()
+        base_faces = np.flatnonzero(base & self.active_face_mask)
+        if not len(base_faces):
+            return True
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self._t("Widen the marked area / הרחבת האזור המסומן"))
+        layout = QVBoxLayout(dialog)
+        note = QLabel("הרחב את הסימון האדום על פני השן בלבד. ההרחבה נעצרת בבקעים בין השיניים ובקו החניכיים. "
+                      "0 משאיר את הסימון כמו שהוא.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        row = QHBoxLayout()
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(0, 60)
+        slider.setValue(0)
+        value = QLabel("0.0 mm")
+        value.setFixedWidth(60)
+        row.addWidget(slider, 1)
+        row.addWidget(value)
+        layout.addLayout(row)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        def preview(tenths):
+            value.setText(f"{tenths / 10:.1f} mm")
+            grown = widen_marked_faces(self.edit_vertices, self.edit_faces, base_faces, tenths / 10) if tenths else base_faces
+            self.pending_face_mask[:] = False
+            self.pending_face_mask[grown] = True
+            self._draw_selection_preview()
+
+        slider.valueChanged.connect(preview)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            self.pending_face_mask[:] = base
+            self._draw_selection_preview()
+            self.cleanup_status.setText("ההרחבה בוטלה. הסימון נשאר כפי שהיה.")
+            return False
+        return True
 
     def _trace_click(self, event):
         from .printable_edit import segment_band_faces, trace_retainer_path

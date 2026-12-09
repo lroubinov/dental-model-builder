@@ -869,3 +869,23 @@ def test_trace_retainer_path_follows_a_faint_strap_between_two_clicks():
     centers = surface[faces[found]].mean(axis=1)
     assert np.abs(centers[:, 1] - 6).max() < 2.5
     assert centers[:, 0].min() < 5 and centers[:, 0].max() > 25
+
+
+def test_widen_marked_faces_stops_at_a_valley():
+    from dental_model_builder.printable_edit import widen_marked_faces
+
+    xs = np.linspace(0, 20, 100)
+    ys = np.linspace(0, 10, 50)
+    xx, yy = np.meshgrid(xs, ys)
+    groove = -0.6 * np.exp(-((xx - 10) / 0.4) ** 2)  # a narrow valley across the surface at x = 10
+    surface = np.column_stack([xx.ravel(), yy.ravel(), groove.ravel()])
+    index = np.arange(len(surface)).reshape(50, 100)
+    quads = np.column_stack([index[:-1, :-1].ravel(), index[:-1, 1:].ravel(), index[1:, 1:].ravel(), index[1:, :-1].ravel()])
+    faces = np.vstack([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])
+    centers = surface[faces].mean(axis=1)
+    marked = np.flatnonzero((np.abs(centers[:, 0] - 7) < 0.5) & (np.abs(centers[:, 1] - 5) < 1))
+    widened = widen_marked_faces(surface, faces, marked, 5.0)
+    grown = surface[faces[widened]].mean(axis=1)
+    assert len(widened) > len(marked)
+    assert grown[:, 0].max() < 10.0          # never crosses the valley
+    assert grown[:, 0].min() < 4.0           # but does grow on its own side

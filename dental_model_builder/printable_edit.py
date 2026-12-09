@@ -1874,6 +1874,62 @@ def _ridge_signal(points, normals, edges, scale):
     return ((points - smooth) * normals).sum(axis=1)
 
 
+def widen_marked_faces(vertices, faces, marked, distance, *, valley=-0.05, scale=1.0):
+    """Grow a marked area by `distance` mm over the tooth surface only.
+
+    Growth stops at concave valleys, which on a scan are the gaps between neighboring teeth and the gingival
+    margin crease, so the widened area stays on the crowns instead of spilling onto the gums or between teeth.
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import dijkstra
+
+    vertices = np.asarray(vertices, dtype=float)
+    faces = np.asarray(faces)
+    marked = np.asarray(marked, dtype=np.int64)
+    if not len(marked) or distance <= 0:
+        return marked
+    margin = distance + 2. * scale
+    pts = vertices[faces[marked]].reshape(-1, 3)
+    low, high = pts.min(axis=0) - margin, pts.max(axis=0) + margin
+    inside = ((vertices >= low) & (vertices <= high)).all(axis=1)
+    patch_faces = np.flatnonzero(inside[faces].all(axis=1))
+    near = np.unique(faces[patch_faces])
+    local_of = np.full(len(vertices), -1)
+    local_of[near] = np.arange(len(near))
+    patch = trimesh.Trimesh(vertices[near], local_of[faces[patch_faces]], process=False)
+    height = _ridge_signal(patch.vertices, patch.vertex_normals, patch.edges_unique, scale)
+    face_height = height[patch.faces].mean(axis=1)
+    link = patch.face_adjacency
+    degree = np.maximum(np.bincount(link.ravel(), minlength=len(face_height)), 1)
+    for _ in range(8):  # average over neighboring triangles so scan noise does not punch holes in the area
+        total = np.bincount(link[:, 0], face_height[link[:, 1]], minlength=len(face_height)) \
+            + np.bincount(link[:, 1], face_height[link[:, 0]], minlength=len(face_height))
+        face_height = 0.5 * face_height + 0.5 * total / degree
+    blocked = face_height < valley
+    face_of = np.full(len(faces), -1)
+    face_of[patch_faces] = np.arange(len(patch_faces))
+    seeds = face_of[marked]
+    seeds = seeds[seeds >= 0]
+    blocked[seeds] = False
+    adjacent = patch.face_adjacency
+    usable = ~blocked[adjacent[:, 0]] & ~blocked[adjacent[:, 1]]
+    adjacent = adjacent[usable]
+    centers = patch.triangles_center
+    gap = np.linalg.norm(centers[adjacent[:, 0]] - centers[adjacent[:, 1]], axis=1)
+    graph = coo_matrix((np.r_[gap, gap], (np.r_[adjacent[:, 0], adjacent[:, 1]], np.r_[adjacent[:, 1], adjacent[:, 0]])),
+                       shape=(len(patch_faces),) * 2).tocsr()
+    reach = dijkstra(graph, directed=False, indices=seeds, min_only=True, limit=distance)
+    inside_mask = np.isfinite(reach)
+    # Majority smoothing: fill pinholes and trim single-triangle spurs so the edge of the area is clean.
+    pairs = patch.face_adjacency
+    for _ in range(3):
+        count = np.bincount(pairs[:, 0], inside_mask[pairs[:, 1]], minlength=len(inside_mask)) \
+            + np.bincount(pairs[:, 1], inside_mask[pairs[:, 0]], minlength=len(inside_mask))
+        inside_mask = np.where(inside_mask, count >= 2, (count >= 2) & ~blocked)
+        inside_mask[seeds] = True
+    return np.union1d(patch_faces[np.flatnonzero(inside_mask)], marked).astype(np.int64)
+
+
 def segment_band_faces(vertices, faces, start, end, half_width=0.9):
     """Faces whose centers lie within `half_width` mm of the straight segment between two points."""
     vertices = np.asarray(vertices, dtype=float)
