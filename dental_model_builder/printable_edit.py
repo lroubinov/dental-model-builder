@@ -1654,6 +1654,8 @@ def finish_shrink_smooth(candidate, marked, *, reduce=True, report_contacts=Fals
         first = int((~marked).sum())
         marked = np.arange(len(faces)) >= first
     patch, retained = faces[marked], faces[~marked]
+    if not len(patch):
+        return candidate, 0  # nothing moved, so there is nothing to check
     limits = vertices[patch].reshape(-1, 3)
     lower, upper = limits.min(axis=0) - 1e-7, limits.max(axis=0) + 1e-7
     nearby = retained
