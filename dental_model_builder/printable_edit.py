@@ -1874,6 +1874,24 @@ def _ridge_signal(points, normals, edges, scale):
     return ((points - smooth) * normals).sum(axis=1)
 
 
+def segment_band_faces(vertices, faces, start, end, half_width=0.9):
+    """Faces whose centers lie within `half_width` mm of the straight segment between two points."""
+    vertices = np.asarray(vertices, dtype=float)
+    faces = np.asarray(faces)
+    start, end = np.asarray(start, dtype=float), np.asarray(end, dtype=float)
+    direction = end - start
+    length_sq = float(direction @ direction)
+    if length_sq < 1e-12:
+        return np.empty(0, dtype=np.int64)
+    low, high = np.minimum(start, end) - half_width, np.maximum(start, end) + half_width
+    inside = ((vertices >= low) & (vertices <= high)).all(axis=1)
+    candidates = np.flatnonzero(inside[faces].any(axis=1))
+    centers = vertices[faces[candidates]].mean(axis=1)
+    along = np.clip(((centers - start) @ direction) / length_sq, 0., 1.)
+    distance = np.linalg.norm(centers - (start + along[:, None] * direction), axis=1)
+    return candidates[distance < half_width].astype(np.int64)
+
+
 def trace_retainer_path(vertices, faces, start, end, *, half_width=0.8, margin=8.):
     """Trace a retainer wire between two clicked points and return the faces that cover it.
 

@@ -4951,6 +4951,7 @@ class MainWindow(QMainWindow):
         self._trace_last = None
         self.trace_button.setChecked(False)
         self.trace_done_button.hide()
+        self.plotter.remove_actor("trace_marker", render=False)
         previous_tool = self.edit_tool
         if previous_tool == "brush" and tool != "brush":
             self._clear_pending_selection()
@@ -5357,7 +5358,7 @@ class MainWindow(QMainWindow):
                 self.last_brush_stroke_point = None
                 return True
 
-            if (self._trace_armed and not shift_down
+            if (self._trace_armed
                     and event_type in {QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease}
                     and event.button() in {Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton}):
                 if event_type == QEvent.Type.MouseButtonPress:
@@ -5477,6 +5478,7 @@ class MainWindow(QMainWindow):
         self._trace_last = None
         self.trace_button.setChecked(False)
         self.trace_done_button.hide()
+        self.plotter.remove_actor("trace_marker", render=True)
         marked = self.pending_face_mask is not None and bool(np.any(self.pending_face_mask))
         if not marked:
             self.cleanup_status.setText("לא סומן חוט. לחץ Trace retainer ונסה שוב.")
@@ -5485,22 +5487,30 @@ class MainWindow(QMainWindow):
         self._add_retainer_spacer()
 
     def _trace_click(self, event):
-        from .printable_edit import trace_retainer_path
+        from .printable_edit import segment_band_faces, trace_retainer_path
 
         picked = self._pick_display_point(self._event_to_display(event.position()))
         if picked is None or self.edit_vertices is None:
             return
         point = trimesh.transform_points([picked], np.linalg.inv(self._rotation_transform()))[0]
+        self.plotter.add_mesh(pv.Sphere(radius=0.45, center=picked), color="#ffd23f", name="trace_marker",
+                              pickable=False, reset_camera=False, render=True)
         if self._trace_last is None:
             self._trace_last = point
             self.cleanup_status.setText("נקודה ראשונה נקבעה. לחץ על נקודה נוספת לאורך החוט.")
             return
         faces = trace_retainer_path(self.edit_vertices, self.edit_faces, self._trace_last, point)
+        followed = bool(len(faces))
+        if not followed:
+            # Could not follow the wire edges: join the two points with a straight band over the surface.
+            faces = segment_band_faces(self.edit_vertices, self.edit_faces, self._trace_last, point)
         self._trace_last = point
         if not len(faces):
-            self.cleanup_status.setText("לא נמצא מסלול בין הנקודות. נסה נקודות קרובות יותר.")
+            self.cleanup_status.setText("לא ניתן לחבר בין הנקודות. לחץ נקודות קרובות יותר לאורך החוט.")
             return
         self._mark_faces(faces, "Trace")
+        if not followed:
+            self.cleanup_status.setText("לא הצלחתי לעקוב אחרי קצוות החוט בין הנקודות, אז חיברתי אותן בקו ישר. נסה נקודות קרובות יותר.")
 
     def _paint_brush_dab(self, point, button):
         selected = self._brush_face_ids(point, previous=self.last_brush_stroke_point)
