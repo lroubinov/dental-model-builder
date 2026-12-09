@@ -133,3 +133,56 @@ def test_mouse_strokes_commit(tmp_path, monkeypatch, printable, dyntopo):
         window.close()
         window.deleteLater()
         app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_selection_dock_follows_marked_faces(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
+    monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(str(tmp_path / "dock.ini"), QSettings.Format.IniFormat))
+    monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    mesh = trimesh.creation.icosphere(subdivisions=3, radius=5)
+    window.source_mesh = mesh
+    window._initialize_manual_edit(mesh)
+    window._display_mesh(mesh, "Loaded scan")
+    window.show()
+    assert getattr(window, "_selection_dock", None) is None or not window._selection_dock.isVisible()
+    window.pending_face_mask[:20] = True
+    window._draw_selection_preview()
+    dock = window._selection_dock
+    assert dock.isVisible() and set(window._selection_buttons) == {"delete", "delete_fill", "fill"}
+    assert window._selection_count.text() == "20"
+    window.pending_face_mask[:] = False
+    window._draw_selection_preview()
+    assert not dock.isVisible()
+    window.close()
+
+
+def test_panel_snaps_to_edges_and_remembers_position(tmp_path, monkeypatch):
+    from PySide6.QtCore import QPoint, QRect
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
+    monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    ini = str(tmp_path / "panels.ini")
+    monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(ini, QSettings.Format.IniFormat))
+    monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    window.show()
+    panel = window.reference_dock
+    panel.show()
+    viewport = QRect(window.plotter.interactor.mapToGlobal(QPoint()), window.plotter.interactor.size())
+    panel.setProperty("side_attached", False)
+    panel.move(viewport.left() + 10, viewport.bottom() - panel.frameGeometry().height() - 9)
+    window._snap_panel_to_viewport_edges(panel)
+    frame = panel.frameGeometry()
+    assert frame.left() == viewport.left() and frame.bottom() == viewport.bottom()
+    window._save_panel_position(panel)
+    panel.move(viewport.center())
+    panel.setProperty("side_attached", False)
+    window._restore_panel_position(panel)
+    assert panel.frameGeometry().topLeft() == frame.topLeft()
+    window.close()

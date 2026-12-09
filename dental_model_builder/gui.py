@@ -298,6 +298,9 @@ class FloatingPanelHandle(QLabel):
                     and viewport.top() <= cursor.y() <= viewport.bottom()):
                 self.panel.setProperty("side_attached", True)
                 window._schedule_side_panels()
+            else:
+                window._snap_panel_to_viewport_edges(self.panel)
+            window._save_panel_position(self.panel)
         self.offset = None
         event.accept()
 
@@ -1741,6 +1744,7 @@ class MainWindow(QMainWindow):
         self.reference_dock.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
         self.reference_dock.setFixedWidth(334)
         self.reference_dock.setProperty("side_attached", True)
+        self.reference_dock.installEventFilter(self)
         self.reference_panel.setStyleSheet("""
             QWidget#referenceRows { background-color: #272b30; }
             QFrame#modelLayer { background-color: #30353b; border-radius: 5px; }
@@ -2100,6 +2104,66 @@ class MainWindow(QMainWindow):
     def _schedule_side_panels(self, *_args):
         if getattr(self, "reference_dock", None) is not None:
             QTimer.singleShot(0, self, self._align_side_panels)
+
+    SNAP_DISTANCE = 28
+
+    def _snap_panel_to_viewport_edges(self, panel):
+        """Move a floating panel flush against the nearest viewport edge on each axis, within 28 px."""
+        viewport = QRect(self.plotter.interactor.mapToGlobal(QPoint()), self.plotter.interactor.size())
+        frame = panel.frameGeometry()
+        x, y = frame.x(), frame.y()
+        if abs(frame.left() - viewport.left()) <= self.SNAP_DISTANCE:
+            x = viewport.left()
+        elif abs(frame.right() - viewport.right()) <= self.SNAP_DISTANCE:
+            x = viewport.right() - frame.width() + 1
+        if abs(frame.top() - viewport.top()) <= self.SNAP_DISTANCE:
+            y = viewport.top()
+        elif abs(frame.bottom() - viewport.bottom()) <= self.SNAP_DISTANCE:
+            y = viewport.bottom() - frame.height() + 1
+        panel.move(x, y)
+
+    def _save_panel_position(self, panel):
+        """Remember a panel as attached, or as an offset from the viewport corner nearest to it."""
+        name = panel.objectName()
+        if not name:
+            return
+        viewport = QRect(self.plotter.interactor.mapToGlobal(QPoint()), self.plotter.interactor.size())
+        frame = panel.frameGeometry()
+        from_right = frame.center().x() > viewport.center().x()
+        from_bottom = frame.center().y() > viewport.center().y()
+        store = self.settings_store
+        store.setValue(f"panels/{name}/attached", bool(panel.property("side_attached")))
+        store.setValue(f"panels/{name}/from_right", from_right)
+        store.setValue(f"panels/{name}/from_bottom", from_bottom)
+        store.setValue(f"panels/{name}/dx", (viewport.right() - frame.right()) if from_right
+                       else frame.left() - viewport.left())
+        store.setValue(f"panels/{name}/dy", (viewport.bottom() - frame.bottom()) if from_bottom
+                       else frame.top() - viewport.top())
+
+    def _restore_panel_position(self, panel):
+        name = panel.objectName()
+        store = self.settings_store
+        if not name or not store.contains(f"panels/{name}/dx"):
+            return
+        if str(store.value(f"panels/{name}/attached", True)).lower() in {"true", "1"}:
+            return
+        viewport = QRect(self.plotter.interactor.mapToGlobal(QPoint()), self.plotter.interactor.size())
+        from_right = str(store.value(f"panels/{name}/from_right")).lower() in {"true", "1"}
+        from_bottom = str(store.value(f"panels/{name}/from_bottom")).lower() in {"true", "1"}
+        dx, dy = int(store.value(f"panels/{name}/dx", 0)), int(store.value(f"panels/{name}/dy", 0))
+        frame = panel.frameGeometry()
+        x = viewport.right() - dx - frame.width() + 1 if from_right else viewport.left() + dx
+        y = viewport.bottom() - dy - frame.height() + 1 if from_bottom else viewport.top() + dy
+        available = self.screen().availableGeometry()
+        panel.setProperty("side_attached", False)
+        panel.move(max(available.left(), min(x, available.right() - frame.width())),
+                   max(available.top(), min(y, available.bottom() - frame.height())))
+
+    def _restore_panel_when_shown(self, watched, event):
+        if event.type() == QEvent.Type.Show and watched.objectName() in {
+                "reference_models_dock", "tooth_placement_dock"} and not watched.property("position_restored"):
+            watched.setProperty("position_restored", True)
+            QTimer.singleShot(0, watched, lambda panel=watched: self._restore_panel_position(panel))
 
     def _viewport_edge(self):
         viewport = self.plotter.interactor
@@ -4573,6 +4637,7 @@ class MainWindow(QMainWindow):
         return True
 
     def eventFilter(self, watched, event):
+        self._restore_panel_when_shown(watched, event)
         viewport = hasattr(self, "plotter") and watched is self.plotter.interactor
         if viewport and event.type() == QEvent.Type.Resize:
             self._schedule_side_panels()
@@ -5719,7 +5784,9 @@ class MainWindow(QMainWindow):
             or not np.any(self.pending_face_mask)
         ):
             self.plotter.remove_actor("manual_selection_preview", render=render)
+            self._update_selection_dock(False)
             return
+        self._update_selection_dock(True)
         cells = pv.CellArray.from_regular_cells(self.edit_faces[self.pending_face_mask])
         actor = self.plotter.renderer.actors.get("manual_selection_preview")
         if actor is None:
@@ -5734,6 +5801,59 @@ class MainWindow(QMainWindow):
         actor.user_matrix = self._rotation_transform()
         if render:
             self.plotter.render()
+
+    def _update_selection_dock(self, has_selection: bool) -> None:
+        """Show Delete, Delete & Fill and Fill beside the viewport while an area is marked."""
+        dock = getattr(self, "_selection_dock", None)
+        if dock is None:
+            if not has_selection:
+                return
+            dock = QDockWidget("Selection / סימון", self)
+            dock.setObjectName("selection_actions_dock")
+            dock.setAllowedAreas(Qt.DockWidgetArea.AllDockWidgetAreas)
+            body = QWidget(dock)
+            row = QHBoxLayout(body)
+            row.setContentsMargins(6, 4, 6, 4)
+            self._selection_count = QLabel()
+            row.addWidget(self._selection_count)
+            self._selection_buttons = {}
+            for key, text, tip, handler in (
+                ("delete", "Delete", "מוחק רק את המשולשים שסומנו, בלי למלא את הפתח.",
+                 lambda: self._delete_marked_faces(delete_only=True)),
+                ("delete_fill", "Delete && Fill", "מוחק את האזור המסומן וממלא את הפתח שנוצר.",
+                 lambda: self._delete_marked_faces()),
+                ("fill", "Fill", "מאתר פתחים ברשת ופותח את בחירת הפתחים למילוי.",
+                 lambda: self._find_and_fill_hole()),
+            ):
+                button = QPushButton(text, body)
+                button.setToolTip(tip)
+                button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                button.clicked.connect(lambda _checked=False, run=handler: run())
+                row.addWidget(button)
+                self._selection_buttons[key] = button
+            dock.setWidget(body)
+            dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable
+                             | QDockWidget.DockWidgetFeature.DockWidgetFloatable)
+            saved = self.settings_store.value("panels/selection_actions_dock/area")
+            try:
+                area = Qt.DockWidgetArea(int(saved)) if saved is not None else Qt.DockWidgetArea.BottomDockWidgetArea
+            except (TypeError, ValueError):
+                area = Qt.DockWidgetArea.BottomDockWidgetArea
+            if area not in (Qt.DockWidgetArea.LeftDockWidgetArea, Qt.DockWidgetArea.RightDockWidgetArea,
+                            Qt.DockWidgetArea.TopDockWidgetArea, Qt.DockWidgetArea.BottomDockWidgetArea):
+                area = Qt.DockWidgetArea.BottomDockWidgetArea
+            self.addDockWidget(area, dock)
+            dock.dockLocationChanged.connect(
+                lambda new_area: self.settings_store.setValue("panels/selection_actions_dock/area", int(new_area.value))
+                if new_area != Qt.DockWidgetArea.NoDockWidgetArea else None)
+            self._selection_dock = dock
+        if has_selection:
+            count = int(np.count_nonzero(self.pending_face_mask)) if self.pending_face_mask is not None else 0
+            self._selection_count.setText(f"{count:,}")
+            self._selection_buttons["delete"].setEnabled(self.delete_only_button.isEnabled())
+            self._selection_buttons["delete_fill"].setEnabled(self.apply_lasso_button.isEnabled())
+            self._selection_buttons["fill"].setEnabled(self.fill_hole_button.isEnabled())
+        dock.setVisible(has_selection)
 
     def _clear_pending_selection(self) -> None:
         if self.pending_face_mask is None:
@@ -9325,6 +9445,8 @@ class MainWindow(QMainWindow):
             return
         title = self._t("Tooth placement / מיקום שן")
         dock = QDockWidget(title, self)
+        dock.setObjectName("tooth_placement_dock")
+        dock.installEventFilter(self)
         dock.setAllowedAreas(Qt.DockWidgetArea.RightDockWidgetArea)
         handle = FloatingPanelHandle(dock)
         dock.setTitleBarWidget(handle)
