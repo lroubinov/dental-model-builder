@@ -15,6 +15,7 @@ Batch reports/
 /*
 !/.gitignore
 !/README.md
+!/THIRD_PARTY_NOTICES.md
 !/pyproject.toml
 !/run_app.ps1
 !/.github/
