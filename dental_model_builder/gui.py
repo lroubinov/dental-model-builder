@@ -1009,10 +1009,7 @@ class MainWindow(QMainWindow):
         failure_cases.set_auto_save(self.save_failures_action.isChecked())
         self.save_failures_action.toggled.connect(self._set_save_failures)
         settings_menu.addAction("Open failure cases folder / תיקיית מקרי כשל", self._open_failure_cases_folder)
-        file_menu_for_export = next((a.menu() for a in self.menuBar().actions() if a.menu() and a.text().replace("&", "") == "File"), None)
-        if file_menu_for_export is not None:
-            file_menu_for_export.addSeparator()
-            file_menu_for_export.addAction("Export settings…", self._show_export_settings)
+        settings_menu.addAction("Export settings… / הגדרות ייצוא (שם קובץ, Slicer)", self._show_export_settings)
         help_menu = self.menuBar().addMenu("Help")
         help_menu.addAction("Help…", self._show_help)
         help_menu.addAction("About…", self._show_about)
