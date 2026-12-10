@@ -1755,6 +1755,26 @@ def folded_smooth_faces(before, after, axis=None):
     return folded
 
 
+def relax_raised(points, original, faces, *, iterations=6, threshold=0.02, step=0.5):
+    """Laplacian-relax only the vertices an Add stroke raised, fading out toward the untouched surface.
+
+    Vertices that did not move stay exactly where they were, so the rim of the added volume is kept while the
+    ridges left by overlapping dabs are leveled. `points` is changed in place; returns the number relaxed.
+    """
+    rise = np.linalg.norm(points - original, axis=1)
+    active = rise > threshold
+    if not active.any():
+        return 0
+    edges = sculpt_edges(np.asarray(faces), len(points))
+    rows, cols = np.vstack((edges, edges[:, ::-1])).T
+    degree = np.maximum(np.bincount(rows, minlength=len(points)), 1)[:, None]
+    weight = np.clip(rise / max(float(rise.max()), 1e-9) * 2.0, 0.0, 1.0)[:, None] * active[:, None]
+    for _ in range(iterations):
+        mean = np.column_stack([np.bincount(rows, points[cols, k], minlength=len(points)) for k in range(3)]) / degree
+        points += step * weight * (mean - points)
+    return int(active.sum())
+
+
 def sculpt_edges(faces, vertex_count):
     """Deduplicate undirected edges in a compact index space."""
     a, b = trimesh.geometry.faces_to_edges(faces).T

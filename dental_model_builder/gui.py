@@ -5735,6 +5735,11 @@ class MainWindow(QMainWindow):
                 self.cleanup_status.setText("אין שינוי נראה לעין. נסה לשנות את רדיוס המברשת או את העוצמה.")
             return
         vertices = self.live_smooth.surface.points.copy() if self.smooth_stroke_changed else None
+        if vertices is not None and mode == "add":
+            # Level the ridges that overlapping dabs leave, then show exactly what will be committed.
+            from .printable_edit import relax_raised
+            relax_raised(vertices, self.live_smooth.original, self.live_smooth.faces, iterations=6)
+            self.live_smooth.points[:] = vertices  # the same array the viewport draws
         self._start_printable_edit(np.asarray(sorted(stroke), dtype=np.int64), smooth=True, smoothed_vertices=vertices,
                                    operation="add_volume" if mode == "add" else None)
 

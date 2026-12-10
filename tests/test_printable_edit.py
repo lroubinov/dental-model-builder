@@ -889,3 +889,20 @@ def test_widen_marked_faces_stops_at_a_valley():
     assert len(widened) > len(marked)
     assert grown[:, 0].max() < 10.0          # never crosses the valley
     assert grown[:, 0].min() < 4.0           # but does grow on its own side
+
+
+def test_relax_raised_levels_added_ridges_and_keeps_untouched_vertices():
+    from dental_model_builder.printable_edit import relax_raised
+
+    plane = trimesh.creation.box(extents=(10, 10, 0.2), subdivisions=1).subdivide_to_size(0.5)
+    original = plane.vertices.copy()
+    points = original.copy()
+    top = np.flatnonzero(points[:, 2] > 0.05)
+    centre = top[(np.abs(points[top, 0]) < 1.5) & (np.abs(points[top, 1]) < 1.5)]
+    points[centre, 2] += 0.4 * (np.arange(len(centre)) % 2)  # a jagged raised patch
+    before = np.ptp(points[centre, 2])
+    changed = relax_raised(points, original, plane.faces, iterations=6)
+    assert changed > 0
+    assert np.ptp(points[centre, 2]) < before
+    far = np.linalg.norm(original[:, :2], axis=1) > 4
+    np.testing.assert_array_equal(points[far], original[far])
