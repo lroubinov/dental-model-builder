@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import sqlite3
+import tempfile
 import time
 from dataclasses import asdict, replace
 from io import BytesIO
@@ -21,7 +22,7 @@ from tempfile import TemporaryDirectory, mkdtemp
 import numpy as np
 import pyvista as pv
 import trimesh
-from PySide6.QtCore import QEvent, QItemSelectionModel, QLibraryInfo, QLockFile, QObject, QPoint, QPointF, QRect, QSettings, QSize, QSignalBlocker, QThread, QTimer, QTranslator, Qt, QUrl, Signal, Slot
+from PySide6.QtCore import QEvent, QProcess, QItemSelectionModel, QLibraryInfo, QLockFile, QObject, QPoint, QPointF, QRect, QSettings, QSize, QSignalBlocker, QThread, QTimer, QTranslator, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QBrush, QCloseEvent, QColor, QDesktopServices, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
@@ -92,7 +93,7 @@ from .text_overlay import DocumentOverlay
 from .view_cube import ViewCube
 from .ui_language import label as localized_label
 from .ui_language import set_language as _set_interface_language
-from . import ui_localize
+from . import help_texts, ui_localize
 
 ui_localize.install()
 
@@ -935,7 +936,11 @@ class MainWindow(QMainWindow):
             self.settings_store.setValue("batch_report_retention_days", days)
             self._expire_batch_reports()
 
-    def _check_for_app_update(self):
+    UPDATE_PROJECT = "lroubinov/dental-model-builder"
+    UPDATE_ASSET = "DentalModelBuilder-Setup.exe"
+
+    def _check_for_app_update(self, silent=False):
+        """Ask GitHub for the latest release. `silent` is the automatic check: it only speaks up for a new version."""
         from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
         from . import __version__
 
@@ -943,8 +948,7 @@ class MainWindow(QMainWindow):
             return
         if not hasattr(self, "_update_network"):
             self._update_network = QNetworkAccessManager(self)
-        project = "lroubinov/dental-model-builder"
-        request = QNetworkRequest(QUrl(f"https://api.github.com/repos/{project}/releases/latest"))
+        request = QNetworkRequest(QUrl(f"https://api.github.com/repos/{self.UPDATE_PROJECT}/releases/latest"))
         request.setTransferTimeout(10000)
         reply = self._update_network.get(request)
         self._update_reply = reply
@@ -956,20 +960,84 @@ class MainWindow(QMainWindow):
                 tag = release.get("tag_name", "")
                 version = tuple(map(int, tag.removeprefix("v").split(".")))
                 installed = tuple(map(int, __version__.split(".")))
-                if len(version) != 3 or not any(asset.get("name") == "DentalModelBuilder-Setup.exe"
-                                                for asset in release.get("assets", [])):
+                asset = next((a for a in release.get("assets", []) if a.get("name") == self.UPDATE_ASSET), None)
+                if len(version) != 3 or asset is None:
                     raise ValueError("The release has no Windows installer.")
             except (ValueError, TypeError, AttributeError):
-                QMessageBox.information(self, "עדכונים", "לא ניתן לבדוק כרגע אם קיים מתקין חדש.")
+                if not silent:
+                    QMessageBox.information(self, "עדכונים", "לא ניתן לבדוק כרגע אם קיים מתקין חדש.")
             else:
                 if version <= installed:
-                    QMessageBox.information(self, "עדכונים", f"הגרסה המותקנת עדכנית ({__version__}).")
-                elif QMessageBox.question(self, "עדכונים", f"זמינה גרסה {tag}. לפתוח את דף ההורדה?") == QMessageBox.StandardButton.Yes:
-                    QDesktopServices.openUrl(QUrl(f"https://github.com/{project}/releases/tag/v{'.'.join(map(str, version))}"))
+                    if not silent:
+                        QMessageBox.information(self, "עדכונים", f"הגרסה המותקנת עדכנית ({__version__}).")
+                else:
+                    self._offer_update(tag, asset.get("browser_download_url", ""))
             finally:
                 reply.deleteLater()
 
         reply.finished.connect(finished)
+
+    def _offer_update(self, tag, download_url):
+        page = f"https://github.com/{self.UPDATE_PROJECT}/releases/tag/{tag}"
+        box = QMessageBox(self)
+        box.setWindowTitle(self._t("עדכונים"))
+        box.setText(self._t(f"זמינה גרסה {tag}. לפתוח את דף ההורדה?"))
+        install = box.addButton(self._t("Download and install"), QMessageBox.ButtonRole.AcceptRole)
+        open_page = box.addButton(self._t("Open the download page"), QMessageBox.ButtonRole.ActionRole)
+        box.addButton(self._t("Later"), QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is open_page:
+            QDesktopServices.openUrl(QUrl(page))
+        elif box.clickedButton() is install:
+            self._download_and_run_installer(download_url, page)
+
+    def _download_and_run_installer(self, url, page):
+        """Download the installer from this project's GitHub release, then start it on the user's confirmation."""
+        from PySide6.QtNetwork import QNetworkRequest
+
+        prefix = f"https://github.com/{self.UPDATE_PROJECT}/releases/download/"
+        if not url.startswith(prefix):
+            QDesktopServices.openUrl(QUrl(page))
+            return
+        target = Path(tempfile.gettempdir()) / self.UPDATE_ASSET
+        request = QNetworkRequest(QUrl(url))
+        request.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
+                             QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy)
+        reply = self._update_network.get(request)
+        self.statusBar().showMessage(self._t("Downloading the update…"))
+
+        def done():
+            try:
+                data = bytes(reply.readAll())
+                if reply.error() or len(data) < 1_000_000:
+                    raise OSError(reply.errorString() or "The download is incomplete.")
+                target.write_bytes(data)
+            except OSError as error:
+                QMessageBox.warning(self, self._t("עדכונים"), f"{self._t('The update could not be downloaded.')} {error}")
+                return
+            finally:
+                reply.deleteLater()
+            if QMessageBox.question(self, self._t("עדכונים"), self._t(
+                    "The installer was downloaded. Close the application and run it now?")) == QMessageBox.StandardButton.Yes:
+                if QProcess.startDetached(str(target), []):
+                    self.close()
+                else:
+                    QMessageBox.warning(self, self._t("עדכונים"), str(target))
+
+        reply.finished.connect(done)
+
+    def _auto_update_check(self):
+        """Once a day, quietly look for a new version unless the user switched automatic updates off."""
+        if not self.settings_store.value("auto_update", True, type=bool):
+            return
+        now = time.time()
+        if now - self.settings_store.value("last_update_check", 0.0, type=float) < 86400:
+            return
+        self.settings_store.setValue("last_update_check", now)
+        self._check_for_app_update(silent=True)
+
+    def _set_auto_update(self, enabled):
+        self.settings_store.setValue("auto_update", bool(enabled))
 
     def _build_ui(self) -> None:
         open_action = QAction("Open scan…", self)
@@ -988,7 +1056,6 @@ class MainWindow(QMainWindow):
         save_document = file_menu.addAction("Save / שמור", self._save_current_document)
         save_document.setShortcut("Ctrl+S")
         file_menu.addAction("פתח תיקיית אבחון קריסות", self._open_crash_logs)
-        file_menu.addAction("בדוק עדכונים…", self._check_for_app_update)
         batch_menu = self.menuBar().addMenu("Batch")
         self.batch_files_action = batch_menu.addAction("Prepare files…", self.open_batch_files)
         self.batch_folder_action = batch_menu.addAction("Prepare folder…", self.open_batch_folder)
@@ -1007,6 +1074,11 @@ class MainWindow(QMainWindow):
         view_menu = self.menuBar().addMenu("View")
         settings_menu = self.menuBar().addMenu("Settings")
         settings_menu.addAction("Language…", self._choose_ui_language)
+        settings_menu.addAction("Check for updates now…", lambda: self._check_for_app_update())
+        self.auto_update_action = settings_menu.addAction("Check for updates automatically")
+        self.auto_update_action.setCheckable(True)
+        self.auto_update_action.setChecked(self.settings_store.value("auto_update", True, type=bool))
+        self.auto_update_action.toggled.connect(self._set_auto_update)
         settings_menu.addAction(self._t("Batch report retention / שמירת דוחות Batch"), self._choose_batch_report_retention)
         self.save_failures_action = settings_menu.addAction("Save failed models for diagnosis / שמירת תקלות לתיעוד")
         self.save_failures_action.setCheckable(True)
@@ -1954,46 +2026,6 @@ class MainWindow(QMainWindow):
     def _t(self, text):
         return localized_label(text, self.ui_language)
 
-    ABOUT_TEXT = (
-        "Dental Model Builder turns intraoral STL scans into clean, printable dental models. It recognizes the "
-        "teeth, trims the gingival margin and builds hollow, horseshoe or full-base models, then checks that "
-        "every model is closed and ready to print.\n\n"
-        "It also repairs holes, sculpts the surface, engraves patient names, adds library teeth, pairs the jaws "
-        "with an occlusion preview, and processes whole folders of scans in a batch or in the background."
-    )
-
-    HELP_HTML = """
-    <h2>Dental Model Builder · Help</h2>
-    <h3>Getting started</h3>
-    <ol>
-      <li><b>Open scan…</b> (Ctrl+O) loads an intraoral STL. <b>Open printable for editing…</b> opens a finished model.
-          You can also drag a file into the window.</li>
-      <li>Choose the model type (Hollow, Horseshoe or Full Base) and press <b>Create model</b>.</li>
-      <li>Review the result, then <b>Export</b> (Ctrl+E). Save (Ctrl+S) keeps the model in the catalog.</li>
-    </ol>
-    <h3>Editing tools (right-hand column)</h3>
-    <ul>
-      <li><b>Brush / Lasso</b>: hold <b>Shift</b> and paint or draw to select an area. Delete, Delete &amp; Fill and Fill
-          appear once something is selected.</li>
-      <li><b>Smooth / Add</b>: hold <b>Shift</b> and drag over the model. Strength, Hardness and Auto Smooth are the sliders.
-          Alt polishes, Ctrl subtracts.</li>
-      <li><b>Add tooth</b>: pick a library tooth, click three points (both neighbors, then the gum), adjust with the gizmo and attach.</li>
-      <li><b>Engraving</b>: type the patient name, optionally pick a spot on the model, and choose engraved or raised letters.</li>
-      <li><b>Color Model</b> previews gums and teeth in a natural shade.</li>
-    </ul>
-    <h3>Panels</h3>
-    <p>Every panel docks to any edge or floats, and remembers its place. <b>View &gt; Reset panel layout</b> restores the defaults.
-       The Model Browser shows all loaded models, their opacity and visibility.</p>
-    <h3>Batch and Folder watch</h3>
-    <p><b>Batch</b> prepares many scans at once and keeps a report you can reopen. <b>Folder watch</b> watches a folder and
-       builds new scans in the background. Failed models can be saved for diagnosis (Settings).</p>
-    <h3>Tips</h3>
-    <ul>
-      <li>UNSAVED appears at the top left of the work window until the model is saved.</li>
-      <li>Hover over any icon to see what it does.</li>
-    </ul>
-    """
-
     def _show_help(self):
         dialog = QDialog(self)
         dialog.setWindowTitle(self._t("Help"))
@@ -2001,7 +2033,7 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(dialog)
         view = QTextBrowser()
         view.setOpenExternalLinks(False)
-        view.setHtml(self.HELP_HTML)
+        view.setHtml(help_texts.HELP[self.ui_language if self.ui_language in help_texts.HELP else "en"])
         layout.addWidget(view)
         close = QPushButton(self._t("Close"))
         close.clicked.connect(dialog.accept)
@@ -2020,7 +2052,9 @@ class MainWindow(QMainWindow):
         art = QLabel()
         art.setPixmap(splash.art_pixmap(width=720))
         layout.addWidget(art)
-        text = QLabel(self.ABOUT_TEXT + f"\n\nVersion {__version__}  ·  Created by Rubinov Lior")
+        text = QLabel(help_texts.ABOUT["he" if self.ui_language == "he" else "en"] + self._t(f"\n\nVersion {__version__}  ·  Created by Rubinov Lior"))
+        if self.ui_language == "he":
+            text.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         text.setWordWrap(True)
         text.setContentsMargins(24, 8, 24, 0)
         layout.addWidget(text)
@@ -8806,8 +8840,8 @@ class MainWindow(QMainWindow):
         table = QTableWidget()
         table.setColumnCount(7)
         table.setHorizontalHeaderLabels([self._t(text) for text in ("Patient", "Scan date", "Jaw", "Clinic", "Processed", "Model", "Backup")])
-        table.horizontalHeaderItem(1).setToolTip("היום שבו קובץ הסריקה נקלט בתיקייה. מחוץ למעקב משמש תאריך יצירת הקובץ.")
-        table.horizontalHeaderItem(4).setToolTip("מועד שמירת המודל המאומת בקטלוג.")
+        table.horizontalHeaderItem(1).setToolTip(self._t("היום שבו קובץ הסריקה נקלט בתיקייה. מחוץ למעקב משמש תאריך יצירת הקובץ."))
+        table.horizontalHeaderItem(4).setToolTip(self._t("מועד שמירת המודל המאומת בקטלוג."))
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection if reference
                                else QTableWidget.SelectionMode.ExtendedSelection)
@@ -8866,7 +8900,7 @@ class MainWindow(QMainWindow):
                     seen.update(jaw["id"] for jaw in pair)
                     model = pair[0]
                 rows.append(model)
-            model_count.setText(f"{len(rows):,} שורות · {len(catalog_rows):,} מודלים בקטלוג")
+            model_count.setText(self._t(f"{len(rows):,} rows · {len(catalog_rows):,} models in the catalog"))
             table.setRowCount(0)
             table.setRowCount(len(rows))
             for index, model in enumerate(rows):
@@ -9002,9 +9036,9 @@ class MainWindow(QMainWindow):
             names = "\n".join(target["filename"] for target in targets)
             answer = QMessageBox.question(
                 dialog, self._t('Delete from catalog'),
-                f"למחוק מהקטלוג עבור {model['patient']}?\n{names}\n\n"
-                "גיבוי הקטלוג יימחק אם זו הרשומה האחרונה שמשתמשת בו. "
-                "קובצי המקור והייצוא יישארו במקומם.",
+                f"Delete from the catalog for {model['patient']}?\n{names}\n\n"
+                "The catalog backup is deleted if this is the last record that uses it. "
+                "The source and export files stay in place.",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
             )
             if answer == QMessageBox.StandardButton.Yes:
@@ -11421,6 +11455,7 @@ def main(app=None, splash=None, background=False) -> None:
                 window.show()
             if not background:
                 QTimer.singleShot(1500, window._show_background_report)
+                QTimer.singleShot(12000, window._auto_update_check)
             status = app.exec()
         finally:
             sys.excepthook = default_hook

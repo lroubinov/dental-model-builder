@@ -264,11 +264,15 @@ _english_to_hebrew = {
     'Discard changes': 'וותר על השינויים',
     'Replace the current workspace?': 'להחליף את סביבת העבודה הנוכחית?',
 }
+import re
+
 from .ui_language_extra import EXTRA as _EXTRA
+from .ui_language_extra import TEMPLATES as _TEMPLATES
 
 _english_to_hebrew.update(_EXTRA)
 _hebrew_to_english = {hebrew: english for english, hebrew in _english_to_hebrew.items()}
 _current = "en"
+_compiled_templates = None
 
 
 def set_language(language):
@@ -281,11 +285,38 @@ def tr(text):
     return label(text, _current) if isinstance(text, str) and text else text
 
 
+def _compile_templates():
+    compiled = []
+    for english, hebrew in _TEMPLATES.items():
+        for source, target, target_language in ((english, hebrew, "he"), (hebrew, english, "en")):
+            pattern = re.escape(source).replace(re.escape("{}"), "(.+?)")
+            compiled.append((re.compile(pattern, re.S), target, target_language))
+    compiled.sort(key=lambda item: -len(item[0].pattern))  # the most specific template wins
+    return compiled
+
+
+def _from_template(text, language):
+    global _compiled_templates
+    if _compiled_templates is None:
+        _compiled_templates = _compile_templates()
+    for pattern, target, target_language in _compiled_templates:
+        if target_language != language:
+            continue
+        match = pattern.fullmatch(text)
+        if match:
+            parts = iter(label(group, language) for group in match.groups())
+            return re.sub(r"\{\}", lambda _m: next(parts), target)
+    return None
+
+
 def label(text, language):
     if text in _english_to_hebrew:
         return _english_to_hebrew[text] if language == "he" else text
     if text in _hebrew_to_english:
         return text if language == "he" else _hebrew_to_english[text]
+    templated = _from_template(text, language)
+    if templated is not None:
+        return templated
     left, sep, right = text.partition(" / ")
     if sep:
         left_he = any("֐" <= char <= "׿" for char in left)
