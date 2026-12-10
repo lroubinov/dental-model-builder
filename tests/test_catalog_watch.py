@@ -199,31 +199,19 @@ def test_background_activity_is_reported_and_window_mode_is_remembered(tmp_path)
     assert queue.activity_since(clock.time() + 5) == []
 
 
-def test_find_chitubox_prefers_pro_and_reports_missing(tmp_path):
-    from dental_model_builder.slicer import find_chitubox, open_in_chitubox
-
-    assert find_chitubox([str(tmp_path)]) is None
-    (tmp_path / "CHITUBOX").mkdir()
-    (tmp_path / "CHITUBOX" / "CHITUBOX.exe").write_bytes(b"")
-    assert find_chitubox([str(tmp_path)]).name == "CHITUBOX.exe"
-    (tmp_path / "CHITUBOX Pro").mkdir()
-    (tmp_path / "CHITUBOX Pro" / "CHITUBOX Pro.exe").write_bytes(b"")
-    assert find_chitubox([str(tmp_path)]).name == "CHITUBOX Pro.exe"
+def test_installed_slicers_are_detected_and_missing_slicer_is_reported(tmp_path):
     import pytest
+    from dental_model_builder.slicer import installed_slicers, open_in_slicer
+
+    assert installed_slicers([str(tmp_path)]) == []
+    for folder, exe in (("CHITUBOX", "CHITUBOX.exe"), ("CHITUBOX Pro", "CHITUBOX Pro.exe"),
+                        ("Prusa3D", "x.exe")):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / exe).write_bytes(b"")
+    (tmp_path / "CHITUBOX" / "LicensingTool.exe").write_bytes(b"")
+    (tmp_path / "PrusaSlicer").mkdir()
+    (tmp_path / "PrusaSlicer" / "prusa-slicer.exe").write_bytes(b"")
+    names = [name for name, _ in installed_slicers([str(tmp_path)])]
+    assert names == ["CHITUBOX Pro", "CHITUBOX", "PrusaSlicer"]
     with pytest.raises(OSError):
-        open_in_chitubox([], executable=tmp_path / "CHITUBOX" / "CHITUBOX.exe")
-
-
-def test_find_chitubox_prefers_pro_and_reports_missing(tmp_path):
-    import pytest
-    from dental_model_builder.slicer import find_chitubox, open_in_chitubox
-
-    assert find_chitubox([str(tmp_path)]) is None
-    (tmp_path / "CHITUBOX").mkdir()
-    (tmp_path / "CHITUBOX" / "CHITUBOX.exe").write_bytes(b"")
-    assert find_chitubox([str(tmp_path)]).name == "CHITUBOX.exe"
-    (tmp_path / "CHITUBOX Pro").mkdir()
-    (tmp_path / "CHITUBOX Pro" / "CHITUBOX Pro.exe").write_bytes(b"")
-    assert find_chitubox([str(tmp_path)]).name == "CHITUBOX Pro.exe"
-    with pytest.raises(OSError):
-        open_in_chitubox([], executable=tmp_path / "CHITUBOX" / "CHITUBOX.exe")
+        open_in_slicer([], executable=tmp_path / "CHITUBOX" / "CHITUBOX.exe")

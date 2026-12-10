@@ -1550,12 +1550,13 @@ class MainWindow(QMainWindow):
         self.export_ready_button.clicked.connect(self._export_ready_models)
         self.export_ready_button.hide()
         export_row.addWidget(self.export_ready_button, 1)
-        self.open_chitubox = QCheckBox("CHITUBOX")
-        self.open_chitubox.setToolTip(self._t(
-            "After exporting all ready models, open them in CHITUBOX. Printing is never started automatically."))
-        self.open_chitubox.setChecked(self.settings_store.value("open_in_chitubox", False, type=bool))
-        self.open_chitubox.toggled.connect(lambda on: self.settings_store.setValue("open_in_chitubox", on))
-        export_row.addWidget(self.open_chitubox)
+        self.open_slicer = QCheckBox(self._t("Slicer"))
+        self.open_slicer.setToolTip(self._t(
+            "After exporting all ready models, open them in your slicer (chosen in Export settings). "
+            "Printing is never started automatically."))
+        self.open_slicer.setChecked(self.settings_store.value("open_in_slicer", False, type=bool))
+        self.open_slicer.toggled.connect(lambda on: self.settings_store.setValue("open_in_slicer", on))
+        export_row.addWidget(self.open_slicer)
         layout.addLayout(export_row)
         self.approve_cut_button = QPushButton("Approve automatic cut / אשר חיתוך אוטומטי")
         self.approve_cut_button.clicked.connect(self._approve_automatic_cut)
@@ -3964,12 +3965,38 @@ class MainWindow(QMainWindow):
         reset = QPushButton(self._t("Reset to default"))
         reset.clicked.connect(lambda: field.setText(DEFAULT_TEMPLATE))
         layout.addWidget(reset, 0, Qt.AlignmentFlag.AlignLeft)
+        from .slicer import installed_slicers
+
+        layout.addWidget(QLabel(self._t("Slicer to open exported models in (the Slicer checkbox next to All ready):")))
+        slicer_box = QComboBox()
+        slicer_box.addItem(self._t("Automatic (first installed)"), "")
+        for label, exe in installed_slicers():
+            slicer_box.addItem(f"{label}", str(exe))
+        saved = self.settings_store.value("slicer_path", "", type=str)
+        if saved and slicer_box.findData(saved) < 0:
+            slicer_box.addItem(Path(saved).stem, saved)
+        slicer_box.setCurrentIndex(max(0, slicer_box.findData(saved)))
+        browse = QPushButton(self._t("Browse for a slicer…"))
+
+        def choose_slicer():
+            chosen, _ = QFileDialog.getOpenFileName(dialog, self._t("Choose the slicer program"), "", "Programs (*.exe)")
+            if chosen:
+                if slicer_box.findData(chosen) < 0:
+                    slicer_box.addItem(Path(chosen).stem, chosen)
+                slicer_box.setCurrentIndex(slicer_box.findData(chosen))
+
+        browse.clicked.connect(choose_slicer)
+        row = QHBoxLayout()
+        row.addWidget(slicer_box, 1)
+        row.addWidget(browse)
+        layout.addLayout(row)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.settings_store.setValue("export_name_template", field.text().strip() or DEFAULT_TEMPLATE)
+            self.settings_store.setValue("slicer_path", slicer_box.currentData() or "")
 
     def _export_patient_name(self, mesh):
         patient = mesh.metadata.get("catalog_patient") or (scan_details(self.source_path)[0] if self.source_path else "")
@@ -9287,10 +9314,11 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, self._t('Batch export'), str(exc))
             return
         folder = run.export_directory or run.folder.parent
-        if count and self.open_chitubox.isChecked():
-            from .slicer import open_in_chitubox
+        if count and self.open_slicer.isChecked():
+            from .slicer import open_in_slicer
             try:
-                open_in_chitubox([i.exported for i in run.items if i.exported and (i.exported != before[id(i)] or i.exported not in already)])
+                open_in_slicer([i.exported for i in run.items if i.exported and (i.exported != before[id(i)] or i.exported not in already)],
+                    self.settings_store.value("slicer_path", "", type=str) or None)
             except OSError as exc:
                 QMessageBox.warning(self, self._t('Batch export'), str(exc))
         if errors:
