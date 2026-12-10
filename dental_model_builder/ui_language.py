@@ -264,7 +264,21 @@ _english_to_hebrew = {
     'Discard changes': 'וותר על השינויים',
     'Replace the current workspace?': 'להחליף את סביבת העבודה הנוכחית?',
 }
+from .ui_language_extra import EXTRA as _EXTRA
+
+_english_to_hebrew.update(_EXTRA)
 _hebrew_to_english = {hebrew: english for english, hebrew in _english_to_hebrew.items()}
+_current = "en"
+
+
+def set_language(language):
+    global _current
+    _current = "he" if language == "he" else "en"
+
+
+def tr(text):
+    """Translate `text` into the language chosen in the interface; unknown text is returned unchanged."""
+    return label(text, _current) if isinstance(text, str) and text else text
 
 
 def label(text, language):

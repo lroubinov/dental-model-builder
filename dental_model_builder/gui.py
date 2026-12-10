@@ -91,6 +91,10 @@ from .tool_icons import mesh_tool_button
 from .text_overlay import DocumentOverlay
 from .view_cube import ViewCube
 from .ui_language import label as localized_label
+from .ui_language import set_language as _set_interface_language
+from . import ui_localize
+
+ui_localize.install()
 
 
 APP_STYLE = """
@@ -767,6 +771,7 @@ class MainWindow(QMainWindow):
         self.resize(1280, 800)
         self.settings_store = QSettings("OpenDentalTools", "DentalModelBuilder")
         self.ui_language = self.settings_store.value("ui_language", "en", type=str)
+        _set_interface_language(self.ui_language)
         self._language_labels = []
         self.source_path: Path | None = None
         self.source_mesh: trimesh.Trimesh | None = None
@@ -1097,15 +1102,9 @@ class MainWindow(QMainWindow):
         panel_scroll.setWidget(sections)
         layout.addWidget(panel_scroll, 1)
         self.model_type = QComboBox()
-        model_type_help = {
-            "Full Base": "Full Base – בסיס מלא וסגור, בלי חלל.",
-            "Horseshoe": "Horseshoe – בסיס בצורת פרסה, בצורת קשת השיניים עם מרכז פתוח. החיתוך בו הוא חיתוך במישור.",
-            "Hollow": "Hollow – קליפה בעובי דופן שאפשר לקבוע, עם חלל פנימי שפתוח מלמטה. עובי הדופן נקבע בשדה Wall thickness.",
-        }
-        for position, name in enumerate(("Full Base", "Horseshoe", "Hollow")):
+        for name in ("Full Base", "Horseshoe", "Hollow"):
             self.model_type.addItem(name, name)
-            self.model_type.setItemData(position, model_type_help[name], Qt.ItemDataRole.ToolTipRole)
-        self.model_type.setToolTip("\n".join(model_type_help.values()))
+        self._refresh_model_type_help()
         self.engrave_patient_name = QCheckBox("Engrave when building / חריטה בעת היצירה")
         self.engrave_patient_name.setToolTip("משלב את חריטת השם ביצירת המודל, גם ב־Batch.")
         self.engraving_name = QLineEdit()
@@ -2259,6 +2258,20 @@ class MainWindow(QMainWindow):
                     self._language_labels.append((button, button.text()))
         self._engraving_side_names = [self.engraving_side.itemText(i) for i in range(self.engraving_side.count())]
 
+    MODEL_TYPE_HELP = {
+        "Full Base": "Full Base – a full, closed base with no cavity.",
+        "Horseshoe": "Horseshoe – a horseshoe-shaped base that follows the dental arch with an open center. "
+                     "It is cut with a planar cut.",
+        "Hollow": "Hollow – a shell with a configurable wall thickness and an inner cavity open from below. "
+                  "The wall thickness is set in the Wall thickness field.",
+    }
+
+    def _refresh_model_type_help(self):
+        helps = {name: self._t(text) for name, text in self.MODEL_TYPE_HELP.items()}
+        for position in range(self.model_type.count()):
+            self.model_type.setItemData(position, helps[self.model_type.itemData(position)], Qt.ItemDataRole.ToolTipRole)
+        self.model_type.setToolTip("\n".join(helps.values()))
+
     def _apply_ui_language(self):
         app = QApplication.instance()
         if previous := getattr(self, "_qt_language_translator", None):
@@ -2269,7 +2282,10 @@ class MainWindow(QMainWindow):
             folder = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
             if translator.load("qtbase_he", folder):
                 app.installTranslator(translator)
+        _set_interface_language(self.ui_language)
         self.setWindowTitle(self._t("Dental Model Builder"))
+        ui_localize.retranslate(self)
+        self._refresh_model_type_help()
         self._left_panel.setLayoutDirection(
             Qt.LayoutDirection.RightToLeft if self.ui_language == "he" else Qt.LayoutDirection.LeftToRight,
         )
@@ -3541,7 +3557,7 @@ class MainWindow(QMainWindow):
             mesh, surface = result
             self._articulator_placement = (self.current_preview_mesh, path.name, mesh, surface, [], partner_key)
             self.plotter.remove_actor("articulator_anchors", render=False)
-            self.articulator_hint.setText("Articulator 1/2 · במבט מאחור: Shift ולחיצה על הקצה השמאלי של בסיס הלסת הראשית.")
+            self.articulator_hint.setText("Articulator 1/2 · From behind: Shift+click the left end of the main jaw base.")
             self.articulator_hint.show()
 
         self._run_reference_task("טוען את המחבר…", load, show)
@@ -3579,7 +3595,7 @@ class MainWindow(QMainWindow):
                                 reset_camera=False)
         if not anchors:
             anchors.append(point)
-            self.articulator_hint.setText("Articulator 2/2 · Shift ולחיצה על הקצה הימני של אותו בסיס. בחר נקודה בגובה דומה.")
+            self.articulator_hint.setText("Articulator 2/2 · Shift+click the right end of the same base. Choose a point at a similar height.")
             return
         partner = self.plotter.renderer.actors.get(partner_key)
         if partner is None:
@@ -5900,7 +5916,7 @@ class MainWindow(QMainWindow):
                 self._submit_dynamic_dab()
             return False
         if mode == "simplify":
-            self.cleanup_status.setText("Enable Dyntopo for Simplify · הפעל Dyntopo לפישוט")
+            self.cleanup_status.setText("Enable Dyntopo for Simplify")
             return False
         if not len(selected):
             return False

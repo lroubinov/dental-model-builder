@@ -500,3 +500,36 @@ def test_retainer_spacer_works_on_a_built_model(tmp_path, monkeypatch):
     assert after > before + 0.15, window.cleanup_status.text()
     monkeypatch.setattr(gui.MainWindow, "_confirm_document_change", lambda self, proceed, *a, **k: proceed())
     window.close()
+
+
+
+@pytest.mark.parametrize("language", ["en", "he"])
+def test_interface_text_follows_the_chosen_language(tmp_path, monkeypatch, language):
+    import re
+    from PySide6.QtGui import QAction
+    from PySide6.QtWidgets import QWidget
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
+    monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    monkeypatch.setattr(gui.MainWindow, "_viewport_surface_points", lambda self, pixels: [None] * len(pixels))
+    ini = str(tmp_path / "language.ini")
+    monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(ini, QSettings.Format.IniFormat))
+    monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
+    QSettings(ini, QSettings.Format.IniFormat).setValue("ui_language", language)
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    texts = set()
+    for widget in window.findChildren(QWidget):
+        if hasattr(widget, "text"):
+            texts.add(widget.text())
+        texts.add(widget.toolTip())
+    for action in window.findChildren(QAction):
+        texts.update((action.text(), action.toolTip()))
+    hebrew = lambda s: any("\u0590" <= c <= "\u05ff" for c in s)
+    if language == "en":
+        wrong = [s for s in texts if isinstance(s, str) and hebrew(s)]
+    else:
+        wrong = [s for s in texts if isinstance(s, str) and re.search("[A-Za-z]{4}", s) and not hebrew(s) and s != "header"]
+    window.close()
+    assert not wrong, wrong[:10]
