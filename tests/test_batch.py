@@ -491,3 +491,17 @@ def test_batch_navigation_includes_all_or_only_exceptions():
     assert target(state, items, 3, 1) is None
     state.batch_exceptions.isChecked = lambda: False
     assert target(state, items, 0, 1) is items[1]
+
+
+def test_export_ready_can_repeat_as_new_copies(tmp_path):
+    stage = tmp_path / "staging"
+    stage.mkdir()
+    destination = tmp_path / "exports"
+    destination.mkdir()
+    (stage / "ready.stl").write_bytes(b"prepared")
+    run = batch.BatchRun(stage, [batch.BatchItem("scan.stl", artifact="ready.stl")])
+    run.set_export_directory(destination)
+    assert run.export_ready() == (1, [])
+    assert run.export_ready() == (0, [])
+    assert run.export_ready(include_exported=True) == (1, [])
+    assert len(list(destination.glob("*.stl"))) == 2

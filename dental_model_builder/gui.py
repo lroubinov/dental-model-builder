@@ -9257,9 +9257,32 @@ class MainWindow(QMainWindow):
         run = self.active_batch_review[0] if self.active_batch_review else self.batch_result
         if run is None or self.busy:
             return
-        already = {i.exported for i in run.items if i.exported}
+        ready = [i for i in run.items if i.artifact and not (i.review or i.error)]
+        previously = [i for i in ready if i.exported]
+        again = False
+        if previously and len(previously) == len(ready):
+            answer = QMessageBox.question(
+                self, self._t('Batch export'),
+                self._t("All ready models were already exported. Export them again as new copies? Existing files are not overwritten."))
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            again = True
+        elif previously:
+            box = QMessageBox(self)
+            box.setWindowTitle(self._t('Batch export'))
+            box.setText(self._t("Some models were already exported."))
+            only_new = box.addButton(self._t("Only new"), QMessageBox.ButtonRole.AcceptRole)
+            everything = box.addButton(self._t("All again (new copies)"), QMessageBox.ButtonRole.ActionRole)
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            if box.clickedButton() is everything:
+                again = True
+            elif box.clickedButton() is not only_new:
+                return
+        already = set() if again else {i.exported for i in run.items if i.exported}
+        before = {id(i): i.exported for i in run.items}
         try:
-            count, errors = run.export_ready(self._batch_export_stem)
+            count, errors = run.export_ready(self._batch_export_stem, include_exported=again)
         except OSError as exc:
             QMessageBox.critical(self, self._t('Batch export'), str(exc))
             return
@@ -9267,7 +9290,7 @@ class MainWindow(QMainWindow):
         if count and self.open_chitubox.isChecked():
             from .slicer import open_in_chitubox
             try:
-                open_in_chitubox([i.exported for i in run.items if i.exported and i.exported not in already])
+                open_in_chitubox([i.exported for i in run.items if i.exported and (i.exported != before[id(i)] or i.exported not in already)])
             except OSError as exc:
                 QMessageBox.warning(self, self._t('Batch export'), str(exc))
         if errors:
@@ -9284,7 +9307,7 @@ class MainWindow(QMainWindow):
         self.batch_navigation.setVisible(bool(items))
         self.export_ready_button.setVisible(bool(items))
         self.export_ready_button.setEnabled(not self.busy and any(
-            not (i.review or i.error or i.exported) and i.artifact for i in items))
+            not (i.review or i.error) and i.artifact for i in items))
         if position < 0:
             self.batch_position.setText(f"0 / {len(items)}")
             self.batch_position.setStyleSheet("")

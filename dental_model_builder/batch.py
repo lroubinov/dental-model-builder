@@ -232,7 +232,7 @@ class BatchRun:
                 raise
             self.save_report()
 
-    def export_ready(self, name_for=None):
+    def export_ready(self, name_for=None, include_exported=False):
         """Publish ready models beside the staging folder without replacing files."""
         count = 0
         errors = []
@@ -240,7 +240,7 @@ class BatchRun:
             items = list(self.items)
             destination = self.export_directory or self.folder.parent
         for item in items:
-            if item.review or item.error or item.exported or not item.artifact:
+            if item.review or item.error or (item.exported and not include_exported) or not item.artifact:
                 continue
             source = self.folder / item.artifact
             started = perf_counter()
