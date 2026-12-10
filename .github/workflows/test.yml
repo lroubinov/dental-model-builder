@@ -60,7 +60,13 @@ jobs:
         with:
           name: dental-model-builder-windows
           path: dist
-      - run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: release-notes
+          path: source
+      - run: |
+          if [ -f "source/release-notes/$TAG.md" ]; then NOTES=(--notes-file "source/release-notes/$TAG.md"); else NOTES=(--generate-notes); fi
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" "${NOTES[@]}"
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
