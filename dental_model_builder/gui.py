@@ -4934,6 +4934,20 @@ class MainWindow(QMainWindow):
         )
         self.print_support_button.setEnabled(
             editing and (printable or source or self._has_support_bar()) and self._support_dialog is None)
+        if self.print_support_button.isEnabled():
+            reason = "Print supports: add a rear bar or a standing foot, and edit them later. / תמיכות הדפסה: בר אחורי או רגלית לעמידה, עם אפשרות לערוך אחר כך."
+        elif self.busy:
+            reason = "Print supports are unavailable while a build or edit is running. / תמיכות הדפסה לא זמינות בזמן בנייה או עריכה."
+        elif standing and not self._has_support_bar():
+            reason = ("This model was built standing, so its bar is already part of the model. Rebuild it without the standing option to edit the bar. / "
+                      "המודל נבנה בעמידה והבר כבר חלק ממנו. בנה מחדש בלי אפשרות העמידה כדי לערוך את הבר.")
+        elif self.current_stage_name != "Printable model":
+            reason = "Print supports work on the printable model. Switch to the Printable model stage. / תמיכות הדפסה פועלות על המודל המוכן. עבור לשלב Printable model."
+        elif not printable:
+            reason = "Print supports need a closed model. Close the open edges first with Find & fill hole. / תמיכות הדפסה דורשות מודל סגור. סגור קודם את הפתחים עם Find & fill hole."
+        else:
+            reason = "Print supports are not available now. / תמיכות הדפסה לא זמינות כרגע."
+        self.print_support_button.setToolTip(self._t(reason))
         self.remove_tooth_button.setEnabled(bool(editing and (printable or source) and available_printable is not None
                                                and any(available_printable.metadata.get("crown_overlaps", ()))))
         self.remove_tooth_button.setToolTip("זמין לשיניים שנוספו עם נתוני שחזור של המשטח שמתחתיהן.")
@@ -6813,6 +6827,30 @@ class MainWindow(QMainWindow):
             return
         self._open_print_support(sidebar_preview=True)
 
+    def _show_viewport_hint(self, text):
+        label = getattr(self, "_viewport_hint", None)
+        parent = self.plotter.interactor
+        if label is None:
+            label = QLabel(parent)
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            label.setWordWrap(True)
+            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            label.setStyleSheet("background: rgba(15, 108, 117, 235); color: white; font-size: 15px; font-weight: 700;"
+                                " padding: 8px 18px; border-radius: 8px;")
+            self._viewport_hint = label
+        label.setText(text)
+        width = min(max(parent.width() - 40, 200), 760)
+        label.setFixedWidth(width)
+        label.adjustSize()
+        label.move(max(0, (parent.width() - label.width()) // 2), 12)
+        label.show()
+        label.raise_()
+
+    def _hide_viewport_hint(self):
+        label = getattr(self, "_viewport_hint", None)
+        if label is not None:
+            label.hide()
+
     def _restore_support_origin(self, origin, record):
         """Put the model with its bar back after the bar dialog was cancelled or the rebuild failed."""
         mesh, report = origin
@@ -7004,6 +7042,7 @@ class MainWindow(QMainWindow):
                     anchors.extend(pair)
                     break
             if len(anchors) == 2:
+                self._hide_viewport_hint()
                 points, options = placement()
                 try:
                     if not sidebar_preview:
@@ -7057,6 +7096,7 @@ class MainWindow(QMainWindow):
                 bar, frame = None, None
                 if not sidebar_preview:
                     self.statusBar().showMessage(hint.text(), 15000)
+                    self._show_viewport_hint(hint.text())
             if standing and foot is None:
                 if frame is None:
                     frame = np.eye(4)
@@ -7161,6 +7201,7 @@ class MainWindow(QMainWindow):
                                        smooth=False, operation="upright_support" if standing else "rear_support")
 
         def finish(_result):
+            self._hide_viewport_hint()
             if origin is not None and not committed and not self.busy:
                 self._restore_support_origin(origin, record)
             for signal, handler in sidebar_connections:
