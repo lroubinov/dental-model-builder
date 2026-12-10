@@ -1550,6 +1550,12 @@ class MainWindow(QMainWindow):
         self.export_ready_button.clicked.connect(self._export_ready_models)
         self.export_ready_button.hide()
         export_row.addWidget(self.export_ready_button, 1)
+        self.open_chitubox = QCheckBox("CHITUBOX")
+        self.open_chitubox.setToolTip(self._t(
+            "After exporting all ready models, open them in CHITUBOX. Printing is never started automatically."))
+        self.open_chitubox.setChecked(self.settings_store.value("open_in_chitubox", False, type=bool))
+        self.open_chitubox.toggled.connect(lambda on: self.settings_store.setValue("open_in_chitubox", on))
+        export_row.addWidget(self.open_chitubox)
         layout.addLayout(export_row)
         self.approve_cut_button = QPushButton("Approve automatic cut / אשר חיתוך אוטומטי")
         self.approve_cut_button.clicked.connect(self._approve_automatic_cut)
@@ -9251,12 +9257,19 @@ class MainWindow(QMainWindow):
         run = self.active_batch_review[0] if self.active_batch_review else self.batch_result
         if run is None or self.busy:
             return
+        already = {i.exported for i in run.items if i.exported}
         try:
             count, errors = run.export_ready(self._batch_export_stem)
         except OSError as exc:
             QMessageBox.critical(self, self._t('Batch export'), str(exc))
             return
         folder = run.export_directory or run.folder.parent
+        if count and self.open_chitubox.isChecked():
+            from .slicer import open_in_chitubox
+            try:
+                open_in_chitubox([i.exported for i in run.items if i.exported and i.exported not in already])
+            except OSError as exc:
+                QMessageBox.warning(self, self._t('Batch export'), str(exc))
         if errors:
             QMessageBox.warning(self, self._t('Batch export'), f"Exported {count}.\n" + "\n".join(errors))
         elif count:

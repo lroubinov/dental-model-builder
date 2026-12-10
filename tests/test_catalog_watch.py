@@ -197,3 +197,33 @@ def test_background_activity_is_reported_and_window_mode_is_remembered(tmp_path)
     rows = queue.activity_since(start)
     assert [(row["path"], row["state"]) for row in rows] == [("a.stl", "done")]
     assert queue.activity_since(clock.time() + 5) == []
+
+
+def test_find_chitubox_prefers_pro_and_reports_missing(tmp_path):
+    from dental_model_builder.slicer import find_chitubox, open_in_chitubox
+
+    assert find_chitubox([str(tmp_path)]) is None
+    (tmp_path / "CHITUBOX").mkdir()
+    (tmp_path / "CHITUBOX" / "CHITUBOX.exe").write_bytes(b"")
+    assert find_chitubox([str(tmp_path)]).name == "CHITUBOX.exe"
+    (tmp_path / "CHITUBOX Pro").mkdir()
+    (tmp_path / "CHITUBOX Pro" / "CHITUBOX Pro.exe").write_bytes(b"")
+    assert find_chitubox([str(tmp_path)]).name == "CHITUBOX Pro.exe"
+    import pytest
+    with pytest.raises(OSError):
+        open_in_chitubox([], executable=tmp_path / "CHITUBOX" / "CHITUBOX.exe")
+
+
+def test_find_chitubox_prefers_pro_and_reports_missing(tmp_path):
+    import pytest
+    from dental_model_builder.slicer import find_chitubox, open_in_chitubox
+
+    assert find_chitubox([str(tmp_path)]) is None
+    (tmp_path / "CHITUBOX").mkdir()
+    (tmp_path / "CHITUBOX" / "CHITUBOX.exe").write_bytes(b"")
+    assert find_chitubox([str(tmp_path)]).name == "CHITUBOX.exe"
+    (tmp_path / "CHITUBOX Pro").mkdir()
+    (tmp_path / "CHITUBOX Pro" / "CHITUBOX Pro.exe").write_bytes(b"")
+    assert find_chitubox([str(tmp_path)]).name == "CHITUBOX Pro.exe"
+    with pytest.raises(OSError):
+        open_in_chitubox([], executable=tmp_path / "CHITUBOX" / "CHITUBOX.exe")
