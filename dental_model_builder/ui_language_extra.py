@@ -256,6 +256,10 @@ EXTRA = {
     'The file was saved but the slicer could not be opened. Choose the slicer in Settings > Export settings.': 'הקובץ נשמר אך לא ניתן היה לפתוח את תוכנת החיתוך. בחר אותה ב־Settings > Export settings.',
     'Attach rear bar': 'חבר בר אחורי',
     'Apply standing base': 'החל בסיס עומד',
+    'The bar was removed. Undo brings it back.': 'הבר הוסר. Undo מחזיר אותו.',
+    'Print bar': 'בר להדפסה',
+    'Edit or move the bar': 'עריכה או הזזה של הבר',
+    'Remove the bar': 'הסרת הבר',
 }
 
 TEMPLATES = {

@@ -805,6 +805,8 @@ class MainWindow(QMainWindow):
         self.last_build_diagnostics = None
         self.engraving_names = {}
         self.engraving_sources = {}
+        self.support_records = {}
+        self._pending_support = None
         self.manual_engraving_placement = None
         self.recognition_counts = []
         self.pending_batch_review: tuple[BatchRun, BatchItem] | None = None
@@ -2934,6 +2936,18 @@ class MainWindow(QMainWindow):
                 remove.clicked.connect(lambda _checked=False, jaw=key, tooth=index: self._remove_crown_layer(jaw, tooth))
                 row.addWidget(remove)
                 layers.addWidget(card)
+        if self._has_support_bar():
+            bar_title = self._t("Print bar / בר להדפסה")
+            card, _, row, badge, name = self._layer_card("B", bar_title, False)
+            row.addWidget(badge)
+            row.addWidget(name, 1)
+            edit = mesh_tool_button(self._t("Edit or move the bar"), "edit")
+            edit.clicked.connect(lambda _checked=False: self._open_print_support())
+            row.addWidget(edit)
+            remove = mesh_tool_button(self._t("Remove the bar"), "trash")
+            remove.clicked.connect(lambda _checked=False: self._remove_support_bar())
+            row.addWidget(remove)
+            layers.addWidget(card)
         layers.addStretch(1)
         scrollbar = self.reference_layer_scroll.verticalScrollBar()
         scroll_position = scrollbar.value()
@@ -2944,6 +2958,7 @@ class MainWindow(QMainWindow):
         scrollbar.setValue(scroll_position)
         has_crowns = bool(self.current_preview_mesh is not None
                           and self.current_preview_mesh.metadata.get("attached_crowns"))
+        has_crowns = has_crowns or self._has_support_bar()
         has_layers = bool(self.reference_models or has_crowns)
         self.reference_reopen.setEnabled(has_layers or self.current_preview_mesh is not None)
         if has_layers and not self._models_panel_collapsed and not self.reference_dock.isVisible():
@@ -4917,7 +4932,8 @@ class MainWindow(QMainWindow):
         self.add_tooth_button.setToolTip(
             add_tooth_reason or "הוספת שן מהספרייה. לא נדרשים נתוני זיהוי שיניים, מספיק מודל סגור."
         )
-        self.print_support_button.setEnabled(editing and (printable or source) and self._support_dialog is None)
+        self.print_support_button.setEnabled(
+            editing and (printable or source or self._has_support_bar()) and self._support_dialog is None)
         self.remove_tooth_button.setEnabled(bool(editing and (printable or source) and available_printable is not None
                                                and any(available_printable.metadata.get("crown_overlaps", ()))))
         self.remove_tooth_button.setToolTip("זמין לשיניים שנוספו עם נתוני שחזור של המשטח שמתחתיהן.")
@@ -6797,6 +6813,35 @@ class MainWindow(QMainWindow):
             return
         self._open_print_support(sidebar_preview=True)
 
+    def _restore_support_origin(self, origin, record):
+        """Put the model with its bar back after the bar dialog was cancelled or the rebuild failed."""
+        mesh, report = origin
+        if self.result is None or self.result.final_mesh is mesh:
+            return
+        self._set_printable_version(mesh, report)
+        if record is not None:
+            record = dict(record)
+            record["origin"] = None
+            self.support_records[id(mesh)] = record
+        self._refresh_reference_panel()
+
+    def _has_support_bar(self):
+        return bool(self.result is not None and self.current_stage_name == "Printable model"
+                    and self.result.final_mesh is not None and id(self.result.final_mesh) in self.support_records)
+
+    @Slot()
+    def _remove_support_bar(self):
+        if self.busy or not self._has_support_bar():
+            return
+        current = self.result.final_mesh
+        base = self.support_records[id(current)]["base"]
+        self.printable_undo.append((current, self.result.report))
+        self.printable_undo = self.printable_undo[-5:]
+        self.printable_redo.clear()
+        self._set_printable_version(base, MeshReport.from_mesh(base))
+        self.cleanup_status.setText(self._t("The bar was removed. Undo brings it back. / הבר הוסר. Undo מחזיר אותו."))
+        self._refresh_reference_panel()
+
     @Slot()
     def _open_print_support(self, *, sidebar_preview=False) -> None:
         from .print_support import (
@@ -6804,10 +6849,22 @@ class MainWindow(QMainWindow):
             standing_foot_metrics, standing_placement, support_lettering,
         )
 
-        mesh = self._printable_target() if sidebar_preview else self._printable_for_tool(self._open_print_support)
+        record = None
+        origin = None
+        if (not sidebar_preview and self.result is not None and self.current_stage_name == "Printable model"
+                and not self.busy and self._support_dialog is None):
+            record = self.support_records.get(id(self.result.final_mesh))
+        if record is not None:
+            # Edit an attached bar: show the model as it was before the bar and rebuild from there.
+            origin = (self.result.final_mesh, self.result.report)
+            mesh = record["base"]
+            self._set_printable_version(mesh, MeshReport.from_mesh(mesh))
+        else:
+            mesh = self._printable_target() if sidebar_preview else self._printable_for_tool(self._open_print_support)
         if (mesh is None or self.busy or self._support_dialog is not None
                 or str(mesh.metadata.get("model_type")).startswith("Standing ")):
             return
+        committed = False
         self._set_edit_tool(None)
         dialog = QDialog(self)
         dialog.setWindowTitle(self._t("Standing base preview / תצוגה מקדימה של בסיס בעמידה")
@@ -7088,11 +7145,24 @@ class MainWindow(QMainWindow):
             standing = bool(mode.currentData())
             if standing:
                 options.update(tilt=tilt.value(), foot_depth=foot_width.value())
+            nonlocal committed
+            committed = True
+            self._pending_support = {
+                "base": mesh, "standing": standing, "origin": origin,
+                "anchors": [np.asarray(point, dtype=float).copy() for point in anchors],
+                "values": {"depth": depth.value(), "height": height.value(), "offset": offset.value(),
+                           "lateral": lateral.value(), "vertical": vertical.value(), "overlap": overlap.value(),
+                           "tilt": tilt.value(), "foot_width": foot_width.value(), "level_ends": level_ends.isChecked(),
+                           "engrave": engrave.isChecked(), "name": name.text(), "letter_height": letter_height.value(),
+                           "letter_depth": letter_depth.value(), "fit_text": fit_text.isChecked()},
+            }
             dialog.accept()
             self._start_printable_edit((points, options, self.engraving_sources.get(id(mesh))),
                                        smooth=False, operation="upright_support" if standing else "rear_support")
 
         def finish(_result):
+            if origin is not None and not committed and not self.busy:
+                self._restore_support_origin(origin, record)
             for signal, handler in sidebar_connections:
                 signal.disconnect(handler)
             self._support_dialog = None
@@ -7120,6 +7190,22 @@ class MainWindow(QMainWindow):
         show_lettering.clicked.connect(face_lettering)
         name.textChanged.connect(preview)
         mode.currentIndexChanged.connect(change_mode)
+        if record is not None:
+            values = record["values"]
+            for field, key in ((depth, "depth"), (height, "height"), (offset, "offset"), (lateral, "lateral"),
+                               (vertical, "vertical"), (overlap, "overlap"), (tilt, "tilt"),
+                               (foot_width, "foot_width"), (letter_height, "letter_height"),
+                               (letter_depth, "letter_depth")):
+                with QSignalBlocker(field):
+                    field.setValue(values[key])
+            for box, key in ((level_ends, "level_ends"), (engrave, "engrave"), (fit_text, "fit_text")):
+                with QSignalBlocker(box):
+                    box.setChecked(values[key])
+            with QSignalBlocker(name):
+                name.setText(values["name"])
+            with QSignalBlocker(mode):
+                mode.setCurrentIndex(1 if record["standing"] else 0)
+            anchors.extend(np.asarray(point, dtype=float).copy() for point in record["anchors"])
         self._support_dialog = dialog
         self._support_picker = None if sidebar_preview else pick
         self.print_support_button.setEnabled(False)
@@ -7513,7 +7599,14 @@ class MainWindow(QMainWindow):
                 warning for warning in self.result.warnings
                 if not warning.startswith("Name engraving could not be applied safely.")
             ]
+        pending, self._pending_support = self._pending_support, None
+        if pending is not None and pending.get("origin") is not None and self.printable_undo:
+            self.printable_undo[-1] = pending["origin"]
         self._set_printable_version(mesh, report, preview)
+        if pending is not None and operation in {"rear_support", "upright_support"}:
+            self.support_records[id(mesh)] = pending
+            self._refresh_reference_panel()
+            self._update_edit_controls()
         if operation == "upright_support":
             clearance = mesh.metadata["standing_center_clearance_mm"]
             area = mesh.metadata["standing_foot_area_mm2"]
@@ -7602,6 +7695,9 @@ class MainWindow(QMainWindow):
             self._restore_smooth_display()
             self.plotter.render()
         self._record_printable_edit(error)
+        pending, self._pending_support = self._pending_support, None
+        if pending is not None and pending.get("origin") is not None:
+            self._restore_support_origin(pending["origin"], self.support_records.get(id(pending["origin"][0])) or pending)
         self._keep_manual_failure(error, "Printable edit failed")
         self._set_busy(False)
         self.stage_combo.setEnabled(True)
@@ -7702,6 +7798,7 @@ class MainWindow(QMainWindow):
         if self.printable_baseline is not None:
             retained.add(id(self.printable_baseline[0]))
         self.engraving_sources = {key: value for key, value in self.engraving_sources.items() if key in retained}
+        self.support_records = {key: value for key, value in self.support_records.items() if key in retained}
         self.result.report = report
         if self.active_batch_review is not None:
             self.result.review_required = self.active_batch_review[1].review or mesh is not self.staged_review_mesh
@@ -8319,6 +8416,7 @@ class MainWindow(QMainWindow):
         self.printable_undo.clear()
         self.printable_redo.clear()
         self.engraving_sources.clear()
+        self.support_records.clear()
         self.preview_cache.clear()
         self.process_preview_views.clear()
         for name in self.SCAN_TOOL_FIELDS:
@@ -9989,6 +10087,7 @@ class MainWindow(QMainWindow):
         self.result = result
         self._reset_engraving_placement()
         self.engraving_sources.clear()
+        self.support_records.clear()
         if result.engraving_source is not None:
             self.engraving_sources[id(result.final_mesh)] = result.engraving_source
             if archive and self.staged_review_mesh is not result.final_mesh:
@@ -10176,6 +10275,7 @@ class MainWindow(QMainWindow):
             self.result.review_required = False
             self.result.engraving_source = None
             self.engraving_sources.clear()
+            self.support_records.clear()
             self._set_busy(False)
             self.progress_text.setText(self._t('Approved'))
             self._choose_stage("Printable model")

@@ -556,3 +556,60 @@ def test_export_saves_a_model_without_a_catalog_patient_name(tmp_path, monkeypat
     assert target.exists()
     monkeypatch.setattr(gui.MainWindow, "_confirm_document_change", lambda self, proceed, *a, **k: proceed())
     window.close()
+
+
+def test_attached_bar_stays_editable_and_listed_in_the_model_browser(tmp_path, monkeypatch):
+    from shapely.geometry import Polygon
+    from PySide6.QtWidgets import QComboBox, QDialogButtonBox, QLabel
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
+    monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(str(tmp_path / "bar.ini"), QSettings.Format.IniFormat))
+    monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
+    from dental_model_builder import print_support
+    monkeypatch.setattr(print_support, "automatic_rear_anchors", lambda mesh, height: iter([[(-9, 0, 3.5), (9, 0, 3.5)]]))
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    arch = Polygon([(-15, -2), (-8, -2), (-8, 19), (8, 19), (8, -2), (15, -2), (15, 28), (-15, 28)])
+    base = trimesh.creation.extrude_polygon(arch, 10, engine="earcut")
+    base.metadata["model_type"] = "Full Base"
+    window.source_mesh = base
+    window.result = gui.PipelineResult(stages={"Printable model": base}, report=gui.MeshReport.from_mesh(base))
+    window._display_mesh(base, "Printable model")
+
+    def wait():
+        until = time.monotonic() + 60
+        while (window.printable_edit_thread is not None or window.busy) and time.monotonic() < until:
+            app.processEvents()
+            time.sleep(.01)
+
+    def press(text_part):
+        box = window._support_dialog.findChildren(QDialogButtonBox)[0]
+        next(b for b in box.buttons() if text_part in b.text()).click()
+
+    window._open_print_support()
+    window._support_dialog.findChildren(QComboBox)[0].setCurrentIndex(1)
+    press("Apply")
+    wait()
+    barred = window.result.final_mesh
+    assert barred is not base and str(barred.metadata.get("model_type")).startswith("Standing ")
+    assert window._has_support_bar() and window.print_support_button.isEnabled()
+    assert any("Print bar" in label.text() or "בר" in label.text()
+               for label in window.reference_opacity_rows.findChildren(QLabel))
+
+    window._open_print_support()
+    assert window.result.final_mesh is base
+    window._support_dialog.reject()
+    assert window.result.final_mesh is barred and window._has_support_bar()
+
+    window._open_print_support()
+    press("Apply")
+    wait()
+    assert window._has_support_bar() and window.result.final_mesh is not barred
+    assert window.printable_undo[-1][0] is barred
+
+    window._remove_support_bar()
+    assert window.result.final_mesh is base and not window._has_support_bar()
+    monkeypatch.setattr(gui.MainWindow, "_confirm_document_change", lambda self, proceed, *a, **k: proceed())
+    window.close()
