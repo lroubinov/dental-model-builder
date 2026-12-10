@@ -269,8 +269,15 @@ import re
 from .ui_language_extra import EXTRA as _EXTRA
 from .ui_language_extra import TEMPLATES as _TEMPLATES
 
+from .ui_language_more import MORE as _MORE
+from .ui_language_more import MORE_TEMPLATES as _MORE_TEMPLATES
+from .ui_language_more import REVERSE_ONLY as _REVERSE_ONLY
+
 _english_to_hebrew.update(_EXTRA)
+_english_to_hebrew.update(_MORE)
+_TEMPLATES = {**_TEMPLATES, **_MORE_TEMPLATES}
 _hebrew_to_english = {hebrew: english for english, hebrew in _english_to_hebrew.items()}
+_hebrew_to_english.update(_REVERSE_ONLY)
 _current = "en"
 _compiled_templates = None
 
@@ -310,6 +317,21 @@ def _from_template(text, language):
 
 
 def label(text, language):
+    source = getattr(text, "source", text)
+    result = _label(str(source), language)
+    return Translated(result, source) if isinstance(source, str) else result
+
+
+class Translated(str):
+    """A translated text that remembers the text it came from, so a later language change starts from the original."""
+
+    def __new__(cls, value, source):
+        item = super().__new__(cls, value)
+        item.source = str(source)
+        return item
+
+
+def _label(text, language):
     if text in _english_to_hebrew:
         return _english_to_hebrew[text] if language == "he" else text
     if text in _hebrew_to_english:
@@ -323,4 +345,22 @@ def label(text, language):
         right_he = any("֐" <= char <= "׿" for char in right)
         if left_he != right_he:
             return left if left_he == (language == "he") else right
-    return text
+    return _by_sentence(text, language)
+
+
+def _by_sentence(text, language):
+    """Translate a message built from several sentences, one sentence at a time."""
+    pieces = re.split(r"((?<=[.?!])\s+|\n+)", text)
+    if len(pieces) < 3:
+        return text
+    changed = False
+    for index in range(0, len(pieces), 2):
+        core = pieces[index].strip()
+        if not core:
+            continue
+        lead = pieces[index][:len(pieces[index]) - len(pieces[index].lstrip())]
+        translated = label(core, language)
+        if translated != core:
+            pieces[index] = lead + translated
+            changed = True
+    return "".join(pieces) if changed else text

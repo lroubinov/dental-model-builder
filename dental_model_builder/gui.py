@@ -2274,24 +2274,29 @@ class MainWindow(QMainWindow):
 
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(failure_cases_folder())))
 
+    @staticmethod
+    def _source_text(widget):
+        """The text a widget was given, before any translation."""
+        return widget.property("_i18n_text") or widget.text()
+
     def _collect_language_labels(self, panel):
         dynamic = (self.batch_position, self.live_batch, self.progress_text, self.recognition_triangle_label,
                    self.engraving_preview_status, self.report_label, self.file_label)
         for widget_type in (QPushButton, QToolButton, QCheckBox, QLabel):
             for widget in panel.findChildren(widget_type):
                 if widget not in dynamic and widget.text():
-                    self._language_labels.append((widget, widget.text()))
+                    self._language_labels.append((widget, self._source_text(widget)))
         for action in self.menuBar().actions():
-            self._language_labels.append((action, action.text()))
+            self._language_labels.append((action, self._source_text(action)))
             if action.menu() is not None:
-                self._language_labels.extend((child, child.text()) for child in action.menu().actions())
-        self._language_labels.extend((widget, widget.text()) for widget in (
+                self._language_labels.extend((child, self._source_text(child)) for child in action.menu().actions())
+        self._language_labels.extend((widget, self._source_text(widget)) for widget in (
             self.color_model, self.shift_hint, self.tooth_placement_back, self.tooth_placement_cancel,
         ))
         for scope in (self.mesh_tools_strip, self.reference_panel):
             for button in scope.findChildren(QToolButton):
                 if button.text() and button.objectName() == "mesh_tool":
-                    self._language_labels.append((button, button.text()))
+                    self._language_labels.append((button, self._source_text(button)))
         self._engraving_side_names = [self.engraving_side.itemText(i) for i in range(self.engraving_side.count())]
 
     MODEL_TYPE_HELP = {
@@ -5941,7 +5946,7 @@ class MainWindow(QMainWindow):
         modifiers = self.sculpt_modifiers
         polish = bool(modifiers & Qt.KeyboardModifier.AltModifier)
         draw = mode == "add" and not polish
-        subtract = self.draw_direction.currentText() == "Subtract" or bool(modifiers & Qt.KeyboardModifier.ControlModifier)
+        subtract = self.draw_direction.currentIndex() == 1 or bool(modifiers & Qt.KeyboardModifier.ControlModifier)
         draw_options = dict(subtract=subtract, hardness=0. if polish else self.hardness.value()/100,
                             auto_smooth=self.auto_smooth.value()/100)
         if self.dynamic_stroke is not None or (mode == "simplify" and polish) or (
@@ -8763,7 +8768,7 @@ class MainWindow(QMainWindow):
                 values = asdict(settings)
                 for key, field in fields.items():
                     if isinstance(field, QComboBox):
-                        values[key] = field.currentText()
+                        values[key] = ui_localize.source_text(field)
                     elif isinstance(field, QCheckBox):
                         values[key] = field.isChecked()
                     else:

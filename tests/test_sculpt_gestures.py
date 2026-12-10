@@ -127,7 +127,7 @@ def test_mouse_strokes_commit(tmp_path, monkeypatch, printable, dyntopo):
             window.add_volume_button.click()
             window.add_volume_button.click()
             assert window.edit_tool == "smooth" and window.add_volume_button.isChecked()
-            assert "יותר משני משולשים" in window.progress_text.text()
+            assert "more than two triangles" in window.progress_text.text()
     finally:
         # The edited models are synthetic fixtures, so discard them on close.
         monkeypatch.setattr(window, "_document_has_changes", lambda: False)
@@ -617,4 +617,55 @@ def test_attached_bar_stays_editable_and_listed_in_the_model_browser(tmp_path, m
     window._remove_support_bar()
     assert window.result.final_mesh is base and not window._has_support_bar()
     monkeypatch.setattr(gui.MainWindow, "_confirm_document_change", lambda self, proceed, *a, **k: proceed())
+    window.close()
+
+
+def test_switching_the_language_while_running_translates_every_widget(tmp_path, monkeypatch):
+    import re
+    from PySide6.QtGui import QAction
+    from PySide6.QtWidgets import QComboBox, QMenu, QTabBar, QWidget
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
+    monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    ini = str(tmp_path / "switch.ini")
+    monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(ini, QSettings.Format.IniFormat))
+    monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
+    QSettings(ini, QSettings.Format.IniFormat).setValue("ui_language", "en")
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    hebrew = lambda s: bool(re.search("[\u0590-\u05ff]", s))
+    proper = re.compile(r"\b(CHITUBOX|STL|GPU|Hollow|Horseshoe|Full Base|Batch|Folder Watch|Articulator|Brush|Lasso|Shift|Ctrl|Alt|Undo|Redo|Dental Model Builder)\b")
+
+    def leftovers():
+        found = set()
+
+        def add(text):
+            if isinstance(text, str) and re.search("[A-Za-z]{3,}", proper.sub("", text)) and not hebrew(text) and text != "header":
+                found.add(text)
+
+        for widget in [window, *window.findChildren(QWidget)]:
+            add(widget.toolTip())
+            if not isinstance(widget, QMenu):
+                add(widget.windowTitle())
+            if hasattr(widget, "text") and callable(widget.text):
+                add(widget.text())
+            if isinstance(widget, QComboBox):
+                for index in range(widget.count()):
+                    add(widget.itemText(index))
+            if isinstance(widget, QTabBar):
+                for index in range(widget.count()):
+                    add(widget.tabText(index))
+        for action in window.findChildren(QAction):
+            add(action.text())
+            add(action.toolTip())
+        return sorted(found)
+
+    window.ui_language = "he"
+    window._apply_ui_language()
+    assert not leftovers(), leftovers()[:12]
+    window.ui_language = "en"
+    window._apply_ui_language()
+    assert not [s for s in (w.text() for w in window.findChildren(QWidget) if hasattr(w, "text") and callable(w.text))
+                if isinstance(s, str) and hebrew(s)]
     window.close()
