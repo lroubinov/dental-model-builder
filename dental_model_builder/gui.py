@@ -6884,7 +6884,7 @@ class MainWindow(QMainWindow):
     def _open_print_support(self, *, sidebar_preview=False) -> None:
         from .print_support import (
             automatic_rear_anchors, rear_bar, standing_bed_transform,
-            standing_foot_metrics, standing_placement, support_lettering,
+            standing_foot_metrics, standing_placement, support_lettering, overhang_area, overhang_faces,
         )
 
         record = None
@@ -6955,6 +6955,15 @@ class MainWindow(QMainWindow):
         fit_text.setChecked(True)
         fit_text.setToolTip(self._t("Reduces the letter height or engraving depth to fit the bar. Proportions follow the font. / מקטין את גובה האותיות או עומק החריטה לפי מידות הבר. הגובה והרוחב נשמרים לפי יחס הגופן."))
         form.addRow(fit_text)
+        overhang_label = QLabel()
+        overhang_label.setWordWrap(True)
+        form.addRow(overhang_label)
+        suggest_tilt = QPushButton(self._t("Suggest the best tilt / הצע זווית הטיה מיטבית"))
+        suggest_tilt.setToolTip(self._t(
+            "Tries tilts from 0 to 45 degrees and picks the one with the least area that needs supports, "
+            "while the center of mass stays over the foot. / בודק זוויות מ־0 עד 45 מעלות ובוחר את זו עם הכי פחות שטח שדורש תמיכות, "
+            "כשמרכז המסה נשאר מעל הרגלית."))
+        form.addRow(suggest_tilt)
         print_check = QLabel()
         print_check.setWordWrap(True)
         print_check.setToolTip(self._t("Geometric estimate from the center of mass and foot area. Check islands and supports in the slicer. / אומדן גיאומטרי לפי מרכז המסה ושטח הרגלית. בסלייסר אפשר לבדוק איים ותמיכות."))
@@ -6988,6 +6997,7 @@ class MainWindow(QMainWindow):
         rear_candidates = ()
         candidate_height = None
         sidebar_connections = []
+        last_placement = {}
 
         def placement():
             points = np.asarray(anchors) + [0, 0, vertical.value()]
@@ -7003,6 +7013,11 @@ class MainWindow(QMainWindow):
             for field in (tilt, foot_width, level_ends):
                 form.setRowVisible(field, standing and not sidebar_preview)
             form.setRowVisible(print_check, standing)
+            form.setRowVisible(overhang_label, standing)
+            form.setRowVisible(suggest_tilt, standing and not sidebar_preview)
+            self.plotter.remove_actor("support_overhang_preview", render=False)
+            overhang_label.clear()
+            last_placement.clear()
             engrave.setText("Engrave on foot / חריטה על הרגלית" if standing else "Engrave on bar / חריטה על הבר")
             print_check.clear()
             lettering_check.clear()
@@ -7112,6 +7127,19 @@ class MainWindow(QMainWindow):
                 relation = (self._t(f"Center of mass inside, {clearance:.1f} mm from the edge / מרכז המסה בפנים, {clearance:.1f} מ״מ מהקצה")
                             if clearance >= 0 else self._t(f"Center of mass outside the foot by {-clearance:.1f} mm / מרכז המסה מחוץ לרגלית ב־{-clearance:.1f} מ״מ"))
                 print_check.setText(self._t(f"Estimated foot area {area:.0f} mm² / שטח רגלית משוער {area:.0f} ממ״ר") + f" · {relation}")
+                if bar is not None:
+                    last_placement.update(bar=bar, frame=frame)
+                mask = overhang_faces(mesh, display_matrix)
+                if mask.any():
+                    patch = mesh.submesh([np.flatnonzero(mask)], append=True)
+                    self.plotter.add_mesh(
+                        pv.PolyData(trimesh.transform_points(patch.vertices, display_matrix),
+                                    pv.CellArray.from_regular_cells(patch.faces)),
+                        name="support_overhang_preview", color="#ff4d4d", opacity=0.95, pickable=False,
+                        reset_camera=False, render=False)
+                overhang_label.setText(self._t(
+                    f"Red areas need supports: {mesh.area_faces[mask].sum():.0f} mm² at {tilt.value():g}° tilt. / "
+                    f"האזורים באדום דורשים תמיכות: {mesh.area_faces[mask].sum():.0f} ממ״ר בהטיה של {tilt.value():g}°."))
                 self.plotter.add_mesh(pv.PolyData(foot.vertices, pv.CellArray.from_regular_cells(foot.faces)),
                                       name="support_foot_preview", color="#55cad8", pickable=False,
                                       reset_camera=False, render=False)
@@ -7211,6 +7239,7 @@ class MainWindow(QMainWindow):
             self.plotter.remove_actor("support_anchor_preview", render=False)
             self.plotter.remove_actor("support_foot_preview", render=False)
             self.plotter.remove_actor("support_text_preview", render=False)
+            self.plotter.remove_actor("support_overhang_preview", render=False)
             self.mesh_actor.user_matrix = original_matrix
             self.plotter.camera_position = original_camera
             self.plotter.camera.parallel_scale = original_scale
@@ -7219,6 +7248,34 @@ class MainWindow(QMainWindow):
             self._update_edit_controls()
             dialog.deleteLater()
 
+        def suggest():
+            if "bar" not in last_placement:
+                return
+            best = None
+            for angle in range(0, 46, 3):
+                try:
+                    matrix, candidate = standing_placement(mesh, last_placement["bar"], last_placement["frame"],
+                                                           float(angle), foot_width.value())
+                except ValueError:
+                    continue
+                center = trimesh.transform_points(np.asarray(mesh.center_mass)[None, :], matrix)[0]
+                _, clearance = standing_foot_metrics(candidate, center)
+                if clearance < 1.0:
+                    continue
+                score = overhang_area(mesh, matrix)
+                if best is None or score < best[1] - 1e-6:
+                    best = (angle, score)
+            if best is None:
+                overhang_label.setText(self._t(
+                    "No tilt keeps the center of mass over the foot. Increase the foot depth. / "
+                    "אין זווית שבה מרכז המסה נשאר מעל הרגלית. הגדל את עומק הרגלית."))
+                return
+            tilt.setValue(best[0])
+            overhang_label.setText(overhang_label.text() + "\n" + self._t(
+                f"Best tilt found: {best[0]}° · {best[1]:.0f} mm² need supports. / "
+                f"הזווית המיטבית: {best[0]}° · {best[1]:.0f} ממ״ר דורשים תמיכות."))
+
+        suggest_tilt.clicked.connect(suggest)
         reset.clicked.connect(clear)
         buttons.accepted.connect(commit)
         buttons.rejected.connect(dialog.reject)

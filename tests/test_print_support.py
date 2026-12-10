@@ -78,3 +78,14 @@ def test_uneven_ends_are_level_on_the_bed_and_visible_foot_engraving_is_cut():
     assert engraved.is_volume and engraved.body_count == 1
     assert engraved.volume < plain.volume
     assert engraved.bounds[0, 2] == pytest.approx(0., abs=1e-6)
+
+
+def test_overhang_area_counts_only_steeply_downward_faces():
+    from dental_model_builder.print_support import overhang_area
+
+    box = trimesh.creation.box((10, 10, 10))
+    box.apply_translation((0, 0, 5))
+    assert overhang_area(box, np.eye(4)) == pytest.approx(0)
+    lifted = np.eye(4)
+    lifted[2, 3] = 20
+    assert overhang_area(box, lifted) == pytest.approx(100)

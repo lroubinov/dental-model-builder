@@ -590,6 +590,11 @@ def test_attached_bar_stays_editable_and_listed_in_the_model_browser(tmp_path, m
 
     window._open_print_support()
     window._support_dialog.findChildren(QComboBox)[0].setCurrentIndex(1)
+    from PySide6.QtWidgets import QPushButton
+    suggest = next(b for b in window._support_dialog.findChildren(QPushButton) if "tilt" in b.text().lower() or "הטיה" in b.text())
+    assert any("mm²" in l.text() or "ממ״ר" in l.text() for l in window._support_dialog.findChildren(QLabel))
+    suggest.click()
+    assert any("Best tilt" in l.text() or "הזווית המיטבית" in l.text() for l in window._support_dialog.findChildren(QLabel)), [l.text() for l in window._support_dialog.findChildren(QLabel)]
     press("Apply")
     wait()
     barred = window.result.final_mesh

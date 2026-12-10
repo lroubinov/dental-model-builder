@@ -345,3 +345,22 @@ def add_print_support(mesh, anchors, *, depth, height, offset, overlap=1.5, late
         if key in mesh.metadata:
             standing.metadata[key] = mesh.metadata[key]
     return standing
+
+
+def overhang_faces(mesh, matrix, limit=0.7, bed_clearance=0.4):
+    """Boolean mask of faces that face the build plate steeply enough to need support when the model is
+    placed with `matrix`. Faces touching the plate (z = 0) are left out. `limit` is the downward normal component
+    (0.7 is a surface within 45 degrees of horizontal)."""
+    import numpy as np
+    import trimesh
+
+    rotation = np.asarray(matrix, dtype=float)[:3, :3]
+    normals = np.asarray(mesh.face_normals) @ rotation.T
+    heights = trimesh.transform_points(np.asarray(mesh.vertices), matrix)[:, 2]
+    low = heights[np.asarray(mesh.faces)].max(axis=1) < bed_clearance
+    return (normals[:, 2] < -limit) & ~low
+
+
+def overhang_area(mesh, matrix, limit=0.7):
+    """Total area in mm2 that would need support for this placement."""
+    return float(mesh.area_faces[overhang_faces(mesh, matrix, limit)].sum())
