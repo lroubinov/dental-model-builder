@@ -253,6 +253,9 @@ EXTRA = {
     'Downloading the update…': 'מוריד את העדכון…',
     'The update could not be downloaded.': 'לא ניתן היה להוריד את העדכון.',
     'The installer was downloaded. Close the application and run it now?': 'המתקין ירד. לסגור את התוכנה ולהריץ אותו עכשיו?',
+    'The file was saved but the slicer could not be opened. Choose the slicer in Settings > Export settings.': 'הקובץ נשמר אך לא ניתן היה לפתוח את תוכנת החיתוך. בחר אותה ב־Settings > Export settings.',
+    'Attach rear bar': 'חבר בר אחורי',
+    'Apply standing base': 'החל בסיס עומד',
 }
 
 TEMPLATES = {

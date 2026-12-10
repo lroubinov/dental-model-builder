@@ -533,3 +533,26 @@ def test_interface_text_follows_the_chosen_language(tmp_path, monkeypatch, langu
         wrong = [s for s in texts if isinstance(s, str) and re.search("[A-Za-z]{4}", s) and not hebrew(s) and s != "header"]
     window.close()
     assert not wrong, wrong[:10]
+
+
+def test_export_saves_a_model_without_a_catalog_patient_name(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
+    monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(str(tmp_path / "e.ini"), QSettings.Format.IniFormat))
+    monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
+    target = tmp_path / "out.stl"
+    monkeypatch.setattr(gui.QFileDialog, "getSaveFileName", lambda *a, **k: (str(target), ""))
+    monkeypatch.setattr(gui.QMessageBox, "information", lambda *a, **k: None)
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    mesh = trimesh.creation.icosphere(subdivisions=3, radius=5)
+    mesh.metadata["model_type"] = "Full Base"
+    mesh.metadata["jaw"] = "upper"
+    window.source_mesh = mesh
+    window.result = gui.PipelineResult(stages={"Printable model": mesh}, report=gui.MeshReport.from_mesh(mesh))
+    window._display_mesh(mesh, "Printable model")
+    window.export_stl()
+    assert target.exists()
+    monkeypatch.setattr(gui.MainWindow, "_confirm_document_change", lambda self, proceed, *a, **k: proceed())
+    window.close()

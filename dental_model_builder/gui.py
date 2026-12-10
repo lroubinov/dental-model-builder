@@ -93,7 +93,7 @@ from .text_overlay import DocumentOverlay
 from .view_cube import ViewCube
 from .ui_language import label as localized_label
 from .ui_language import set_language as _set_interface_language
-from . import help_texts, ui_localize
+from . import click_feedback, help_texts, ui_localize
 
 ui_localize.install()
 
@@ -4471,7 +4471,7 @@ class MainWindow(QMainWindow):
             self._set_workspace_theme(self.gray_theme_action.isChecked())
 
     def _set_workspace_theme(self, gray):
-        QApplication.instance().setStyleSheet(APP_STYLE + (GRAY_STYLE if gray else ""))
+        QApplication.instance().setStyleSheet(APP_STYLE + (GRAY_STYLE if gray else "") + click_feedback.STYLE)
         bottom, top = ("#303538", "#52575c") if gray else ("#cbd5dc", "#f7f9fa")
         custom = self.settings_store.value("workspace_background", "", type=str)
         self.plotter.set_background(custom or bottom, top=None if custom else top)
@@ -6821,7 +6821,7 @@ class MainWindow(QMainWindow):
         form.addRow(mode)
         if sidebar_preview:
             mode.setCurrentIndex(1)
-        hint = QLabel("סובב את המודל וסמן נקודה בכל קצה אחורי עם Shift + קליק שמאלי.")
+        hint = QLabel(self._t("Rotate the model, then hold SHIFT and left-click to place the bar at each rear end. / סובב את המודל, החזק SHIFT ולחץ קליק שמאלי כדי למקם את הבר בכל קצה אחורי."))
         hint.setWordWrap(True)
         form.addRow(hint)
 
@@ -6831,7 +6831,7 @@ class MainWindow(QMainWindow):
             field.setSingleStep(0.25)
             field.setValue(value)
             field.setSuffix(suffix)
-            form.addRow(label, field)
+            form.addRow(self._t(label), field)
             return field
 
         depth = measurement("Bar thickness / עובי הבר", 1.5, 15, self.standing_bar_thickness.value())
@@ -6844,13 +6844,13 @@ class MainWindow(QMainWindow):
         foot_width = measurement("Foot depth / עומק הרגלית", 4, 24, self.standing_foot_depth.value())
         level_ends = QCheckBox(self._t('Level both rear ends'))
         level_ends.setChecked(True)
-        level_ends.setToolTip("מיישר את המודל לפי הפרשי הגובה בין שתי נקודות החיבור. הרגלית נשארת שטוחה על משטח ההדפסה.")
+        level_ends.setToolTip(self._t("Levels the model using the height difference between the two attachment points. The foot stays flat on the build plate. / מיישר את המודל לפי הפרשי הגובה בין שתי נקודות החיבור. הרגלית נשארת שטוחה על משטח ההדפסה."))
         form.addRow(level_ends)
         engrave = QCheckBox(self._t('Engrave on bar'))
         form.addRow(engrave)
         name = QLineEdit(self.engraving_name.text().strip())
-        name.setPlaceholderText("הקלד כאן את השם לחריטה")
-        form.addRow("שם לחריטה", name)
+        name.setPlaceholderText(self._t("Type the engraving name here / הקלד כאן את השם לחריטה"))
+        form.addRow(self._t("Engraving name / שם לחריטה"), name)
         letter_height = measurement("Letter height / גובה אותיות", 1.05, 50, self.engraving_height.value())
         letter_depth = measurement("Letter depth / עומק חריטה", 0.05, 30, self.engraving_depth.value())
         if sidebar_preview:
@@ -6858,18 +6858,18 @@ class MainWindow(QMainWindow):
                 target.setRange(source.minimum(), source.maximum())
         fit_text = QCheckBox(self._t('Auto-fit text'))
         fit_text.setChecked(True)
-        fit_text.setToolTip("מקטין את גובה האותיות או עומק החריטה לפי מידות הבר. הגובה והרוחב נשמרים לפי יחס הגופן.")
+        fit_text.setToolTip(self._t("Reduces the letter height or engraving depth to fit the bar. Proportions follow the font. / מקטין את גובה האותיות או עומק החריטה לפי מידות הבר. הגובה והרוחב נשמרים לפי יחס הגופן."))
         form.addRow(fit_text)
         print_check = QLabel()
         print_check.setWordWrap(True)
-        print_check.setToolTip("אומדן גיאומטרי לפי מרכז המסה ושטח הרגלית. בסלייסר אפשר לבדוק איים ותמיכות.")
+        print_check.setToolTip(self._t("Geometric estimate from the center of mass and foot area. Check islands and supports in the slicer. / אומדן גיאומטרי לפי מרכז המסה ושטח הרגלית. בסלייסר אפשר לבדוק איים ותמיכות."))
         form.addRow(print_check)
         lettering_check = QLabel()
         lettering_check.setWordWrap(True)
         form.addRow(lettering_check)
         lettering_image = QLabel()
         lettering_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lettering_image.setToolTip("צורת החריטה בפועל, כפי שהיא נראית ממול")
+        lettering_image.setToolTip(self._t("The actual engraving shape, seen from the front / צורת החריטה בפועל, כפי שהיא נראית ממול"))
         form.addRow(lettering_image)
         show_lettering = QPushButton(self._t("Show engraved side / הצג את צד החריטה"))
         form.addRow(show_lettering)
@@ -6992,12 +6992,14 @@ class MainWindow(QMainWindow):
                     if sidebar_preview:
                         hint.setText(self._t("Automatic preview with the current settings. / תצוגה אוטומטית לפי ההגדרות הנוכחיות."))
                     else:
-                        hint.setText("כוון את מיקום הבר לפי התצוגה."
-                                     if not standing else "המודל והרגלית מוטים בתצוגה. אשר ואז ייצא דרך Export.")
+                        hint.setText(self._t("Adjust the bar position using the preview. / כוון את מיקום הבר לפי התצוגה.")
+                                     if not standing else self._t("The model and foot are tilted in the preview. Approve, then export with Export. / המודל והרגלית מוטים בתצוגה. אשר ואז ייצא דרך Export."))
             else:
                 hint.setText((placement_error or self._t("Could not locate two rear attachment points. / לא נמצאו שתי נקודות חיבור אחוריות."))
-                             if sidebar_preview else f"סמן נקודה בכל קצה אחורי עם Shift + קליק שמאלי ({len(anchors)}/2).")
+                             if sidebar_preview else self._t(f"Hold SHIFT and left-click to place the bar at each rear end ({len(anchors)}/2). / החזק SHIFT ולחץ קליק שמאלי כדי למקם את הבר בכל קצה אחורי ({len(anchors)}/2)."))
                 bar, frame = None, None
+                if not sidebar_preview:
+                    self.statusBar().showMessage(hint.text(), 15000)
             if standing and foot is None:
                 if frame is None:
                     frame = np.eye(4)
@@ -7010,9 +7012,9 @@ class MainWindow(QMainWindow):
             if foot is not None:
                 center = trimesh.transform_points(np.asarray(mesh.center_mass)[None, :], display_matrix)[0]
                 area, clearance = standing_foot_metrics(foot, center)
-                relation = (f"מרכז המסה בפנים, {clearance:.1f} מ״מ מהקצה"
-                            if clearance >= 0 else f"מרכז המסה מחוץ לרגלית ב־{-clearance:.1f} מ״מ")
-                print_check.setText(f"שטח רגלית משוער {area:.0f} ממ״ר · {relation}")
+                relation = (self._t(f"Center of mass inside, {clearance:.1f} mm from the edge / מרכז המסה בפנים, {clearance:.1f} מ״מ מהקצה")
+                            if clearance >= 0 else self._t(f"Center of mass outside the foot by {-clearance:.1f} mm / מרכז המסה מחוץ לרגלית ב־{-clearance:.1f} מ״מ"))
+                print_check.setText(self._t(f"Estimated foot area {area:.0f} mm² / שטח רגלית משוער {area:.0f} ממ״ר") + f" · {relation}")
                 self.plotter.add_mesh(pv.PolyData(foot.vertices, pv.CellArray.from_regular_cells(foot.faces)),
                                       name="support_foot_preview", color="#55cad8", pickable=False,
                                       reset_camera=False, render=False)
@@ -7078,7 +7080,7 @@ class MainWindow(QMainWindow):
             points, options = placement()
             text = name.text().strip() if engrave.isChecked() else ""
             if engrave.isChecked() and not text:
-                hint.setText("הזן טקסט לחריטה על הבר.")
+                hint.setText(self._t("Enter the text to engrave on the bar. / הזן טקסט לחריטה על הבר."))
                 return
             options.update(text=text, font=self.engraving_font.currentFont().family(),
                            letter_height=letter_height.value(), letter_depth=letter_depth.value(),
@@ -11356,7 +11358,7 @@ class MainWindow(QMainWindow):
                 return
         self.plotter.remove_actor("thin_hollow_rim", render=False)
         jaw = self._export_jaw_name(mesh, self.source_path)
-        stem = (self._export_file_stem(patient, jaw, model_type) + ".stl" if jaw in ("upper", "lower")
+        stem = (self._export_file_stem(self._export_patient_name(mesh), jaw, model_type) + ".stl" if jaw in ("upper", "lower")
                 else f"{self.source_path.stem}_printable.stl" if self.source_path else "printable_model.stl")
         if draft:
             stem = f"{self.source_path.stem if self.source_path else 'model'}_draft.stl"
@@ -11378,6 +11380,13 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, self._t('Export failed'), str(exc))
             return
         self.statusBar().showMessage(f"Exported {destination.name}")
+        if self.open_slicer.isChecked():
+            from .slicer import open_in_slicer
+            try:
+                open_in_slicer([str(destination)], self.settings_store.value("slicer_path", "", type=str) or None)
+            except OSError as exc:
+                QMessageBox.warning(self, self._t("Export complete"), self._t(
+                    "The file was saved but the slicer could not be opened. Choose the slicer in Settings > Export settings.") + f"\n{exc}")
         QMessageBox.information(self, self._t('Export complete'), f"{destination}\n\n{check}")
 
 
@@ -11396,7 +11405,8 @@ def main(app=None, splash=None, background=False) -> None:
     app.setApplicationName("Dental Model Builder")
     app.setOrganizationName("OpenDentalTools")
     app.setStyle("Fusion")
-    app.setStyleSheet(APP_STYLE)
+    app.setStyleSheet(APP_STYLE + click_feedback.STYLE)
+    app._click_feedback = click_feedback.ClickFeedback(app)
     storage = data_root()
     storage.mkdir(parents=True, exist_ok=True)
     lock = QLockFile(str(storage / "desktop.lock"))
