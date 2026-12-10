@@ -3987,11 +3987,17 @@ class MainWindow(QMainWindow):
         row.addWidget(slicer_box, 1)
         row.addWidget(browse)
         layout.addLayout(row)
+        auto_export = QCheckBox(self._t("After a Batch or Folder Watch run, export the models that need no review automatically"))
+        auto_export.setToolTip(self._t("Uses the export folder and file naming above. With the Slicer checkbox on, "
+                                       "the slicer opens too, but only while the window is visible."))
+        auto_export.setChecked(self.settings_store.value("auto_export_after_batch", False, type=bool))
+        layout.addWidget(auto_export)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.settings_store.setValue("auto_export_after_batch", auto_export.isChecked())
             self.settings_store.setValue("export_name_template", field.text().strip() or DEFAULT_TEMPLATE)
             self.settings_store.setValue("slicer_path", slicer_box.currentData() or "")
 
@@ -8007,6 +8013,29 @@ class MainWindow(QMainWindow):
         if self.batch_completed and self.batch_result is not None:
             if not self.busy:
                 self.statusBar().showMessage(f"{len(self.batch_result.items)} batch files processed.")
+            if self.settings_store.value("auto_export_after_batch", False, type=bool):
+                self._auto_export_after_batch(self.batch_result)
+
+    def _auto_export_after_batch(self, run: BatchRun) -> None:
+        """Publish the models that need no review as soon as a Batch or Folder Watch run ends."""
+        before = {id(i): i.exported for i in run.items}
+        try:
+            count, errors = run.export_ready(self._batch_export_stem)
+        except OSError as exc:
+            self.statusBar().showMessage(f"Automatic export failed: {exc}")
+            return
+        message = f"Automatically exported {count} models to {run.export_directory or run.folder.parent}"
+        if errors:
+            message += f" ({len(errors)} failed)"
+        self.statusBar().showMessage(message, 15000)
+        if count and self.open_slicer.isChecked() and self.isVisible():
+            from .slicer import open_in_slicer
+            try:
+                open_in_slicer([i.exported for i in run.items if i.exported and i.exported != before[id(i)]],
+                               self.settings_store.value("slicer_path", "", type=str) or None)
+            except OSError as exc:
+                self.statusBar().showMessage(str(exc), 15000)
+        self._update_batch_navigation()
 
     def _open_saved_batch(self):
         if self.busy or self.batch_thread is not None:
