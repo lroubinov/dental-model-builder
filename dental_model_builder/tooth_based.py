@@ -19,6 +19,7 @@ from dental_model_builder.crown_coverage import supported_tooth_labels, suspecte
 from dental_model_builder.pipeline import (
     DEFAULT_TOOTH_FACE_LIMIT, MAX_GPU_TOOTH_FACE_LIMIT, ModelBuildError, _boundary_edges,
 )
+from dental_model_builder.gpu_detect import gpu_failure, mark_gpu_failed
 from dental_model_builder.tooth_gpu_batch import GpuWorkerUnavailable
 from experiments.aligned_silhouette_base import verify_protected_surface
 from experiments.approved_base_hollow import HollowOpeningError, build_hollow, verify_exported_opening
@@ -146,62 +147,76 @@ def saved_prediction(scan, use_gpu, progress, *, face_limit=DEFAULT_TOOTH_FACE_L
         raise ModelBuildError("DentalModelSeg is not configured for this installation. Choose a plane cut or configure the local recognition environment.")
     cache.mkdir(parents=True, exist_ok=True)
 
-    device = "cuda:0" if use_gpu else "cpu"
-    if read_error is not None:
-        progress("Saved tooth recognition is unreadable. Running fresh recognition.", 38)
-    progress(f"Recognizing teeth on {'GPU' if use_gpu else 'CPU'}", 39)
-    with TemporaryDirectory(dir=cache) as folder:
-        proxy = surface(scan)
-        if proxy.n_cells > face_limit:
-            proxy = proxy.decimate_pro(
-                1 - face_limit / proxy.n_cells, preserve_topology=True, boundary_vertex_deletion=False
-            )
-        progress(f"Recognizing teeth on {'GPU' if use_gpu else 'CPU'} ({proxy.n_cells:,} triangles)", 40)
-        input_path = Path(folder) / "scan.stl"
-        proxy.save(input_path)
-        env = dict(os.environ, MPLCONFIGDIR=str(cache), MLFLOW_DISABLE_AGENT_HINT="1")
-        env.pop("PYTHONPATH", None)
-        if use_gpu and any((gpu_source / "pytorch3d").glob("_C*.pyd")):
-            env["PYTHONPATH"] = str(gpu_source)
-        command = [
-            str(python), str(runner), "--surf", str(input_path), "--model", str(model),
-            "--out", folder, "--device", device, "--num_workers", "0" if use_gpu else "1",
-            "--array_name", "DentalModelSegLabel",
-        ]
-        shared_worker_used = False
-        if use_gpu and gpu_worker is not None:
+    if use_gpu and gpu_failure() is not None:
+        return _cpu_fallback(scan, progress, gpu_failure())
+    try:
+        device = "cuda:0" if use_gpu else "cpu"
+        if read_error is not None:
+            progress("Saved tooth recognition is unreadable. Running fresh recognition.", 38)
+        progress(f"Recognizing teeth on {'GPU' if use_gpu else 'CPU'}", 39)
+        with TemporaryDirectory(dir=cache) as folder:
+            proxy = surface(scan)
+            if proxy.n_cells > face_limit:
+                proxy = proxy.decimate_pro(
+                    1 - face_limit / proxy.n_cells, preserve_topology=True, boundary_vertex_deletion=False
+                )
+            progress(f"Recognizing teeth on {'GPU' if use_gpu else 'CPU'} ({proxy.n_cells:,} triangles)", 40)
+            input_path = Path(folder) / "scan.stl"
+            proxy.save(input_path)
+            env = dict(os.environ, MPLCONFIGDIR=str(cache), MLFLOW_DISABLE_AGENT_HINT="1")
+            env.pop("PYTHONPATH", None)
+            if use_gpu and any((gpu_source / "pytorch3d").glob("_C*.pyd")):
+                env["PYTHONPATH"] = str(gpu_source)
+            command = [
+                str(python), str(runner), "--surf", str(input_path), "--model", str(model),
+                "--out", folder, "--device", device, "--num_workers", "0" if use_gpu else "1",
+                "--array_name", "DentalModelSegLabel",
+            ]
+            shared_worker_used = False
+            if use_gpu and gpu_worker is not None:
+                try:
+                    gpu_worker.predict(command, env)
+                except GpuWorkerUnavailable:
+                    progress("Shared GPU worker unavailable. Trying single-scan GPU recognition.", 42)
+                else:
+                    shared_worker_used = True
+            done = None
+            if not shared_worker_used:
+                done = subprocess.run(command, env=env, capture_output=True, text=True, errors="replace",
+                                      timeout=1200, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            candidate = Path(folder) / "scan_pred.vtk"
+            if (done is not None and done.returncode != 0) or not candidate.is_file():
+                detail = "The GPU worker did not produce a result." if done is None else (
+                    "\n".join((done.stderr or done.stdout).strip().splitlines()[-3:])
+                )
+                raise ModelBuildError(f"Tooth recognition failed on {device}.\n{detail}")
             try:
-                gpu_worker.predict(command, env)
-            except GpuWorkerUnavailable:
-                progress("Shared GPU worker unavailable. Trying single-scan GPU recognition.", 42)
-            else:
-                shared_worker_used = True
-        done = None
-        if not shared_worker_used:
-            done = subprocess.run(command, env=env, capture_output=True, text=True, errors="replace",
-                                  timeout=1200, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        candidate = Path(folder) / "scan_pred.vtk"
-        if (done is not None and done.returncode != 0) or not candidate.is_file():
-            detail = "The GPU worker did not produce a result." if done is None else (
-                "\n".join((done.stderr or done.stdout).strip().splitlines()[-3:])
-            )
-            raise ModelBuildError(f"Tooth recognition failed on {device}.\n{detail}")
-        try:
-            prediction = pv.read(candidate).triangulate()
-            score = transfer_labels(scan, prediction)
-        except (KeyError, OSError, ValueError, RuntimeError) as error:
-            raise ModelBuildError(f"Could not read the new tooth recognition from {device}: {error}") from error
-        # Create the published file in the cache itself to inherit its permissions.
-        with NamedTemporaryFile(dir=cache, suffix=".tmp", delete=False) as staging:
-            staging_path = Path(staging.name)
-        try:
-            with candidate.open("rb") as source, staging_path.open("wb") as output:
-                copyfileobj(source, output)
-            staging_path.replace(target)
-        finally:
-            staging_path.unlink(missing_ok=True)
-        progress(f"Tooth recognition completed on {'GPU' if use_gpu else 'CPU'} ({proxy.n_cells:,} triangles)", 48)
-        return prediction, score
+                prediction = pv.read(candidate).triangulate()
+                score = transfer_labels(scan, prediction)
+            except (KeyError, OSError, ValueError, RuntimeError) as error:
+                raise ModelBuildError(f"Could not read the new tooth recognition from {device}: {error}") from error
+            # Create the published file in the cache itself to inherit its permissions.
+            with NamedTemporaryFile(dir=cache, suffix=".tmp", delete=False) as staging:
+                staging_path = Path(staging.name)
+            try:
+                with candidate.open("rb") as source, staging_path.open("wb") as output:
+                    copyfileobj(source, output)
+                staging_path.replace(target)
+            finally:
+                staging_path.unlink(missing_ok=True)
+            progress(f"Tooth recognition completed on {'GPU' if use_gpu else 'CPU'} ({proxy.n_cells:,} triangles)", 48)
+            return prediction, score
+    except (ModelBuildError, subprocess.TimeoutExpired) as error:
+        if not use_gpu or "cancelled" in str(error).lower():
+            raise
+        return _cpu_fallback(scan, progress, str(error))
+
+
+def _cpu_fallback(scan, progress, reason):
+    """The graphics card could not run recognition: continue this and later scans on the CPU."""
+    mark_gpu_failed(reason)
+    progress("GPU tooth recognition failed. Continuing on the CPU (slower).", 39)
+    return saved_prediction(scan, False, progress)
 
 
 def _complete_standard_arch(prediction):

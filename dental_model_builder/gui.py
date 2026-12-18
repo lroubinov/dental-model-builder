@@ -87,6 +87,7 @@ from .catalog import Catalog, copy_legacy_catalog, data_root, filter_models, leg
 from .diagnostics import format_recognition_triangles, recognition_triangle_count, recognition_triangle_counts
 from .engraving import (engrave_name, engraving_geometry, freehand_preview, hits_tooth_columns,
                         infer_engraving_geometry, automatic_engraving_plan, engraving_contact_patch)
+from .gpu_detect import GpuStatus, detect_gpu, gpu_failure
 from .folder_watch import WatchQueue, launch_background, remove_background_startup, start_background, startup_registered
 from .tool_icons import mesh_tool_button
 from .text_overlay import DocumentOverlay
@@ -759,6 +760,7 @@ class BatchWorker(QObject):
 
 class MainWindow(QMainWindow):
     dynamic_dab_finished = Signal(object, object)
+    gpu_status_ready = Signal(object)
     archive_finished = Signal(object, object, object)
     SCAN_TOOL_FIELDS = (
         "edit_vertices", "edit_faces", "edit_face_centers", "display_face_centers", "display_vertices",
@@ -1334,6 +1336,17 @@ class MainWindow(QMainWindow):
         self.tooth_gpu = QCheckBox("Use GPU for tooth recognition")
         self.tooth_gpu.setToolTip("כשמסומן, זיהוי השיניים וניסיונות הזיהוי החוזרים רצים על ה־GPU.")
         self.tooth_gpu.toggled.connect(self._trim_mode_changed)
+        self.tooth_device_auto = QCheckBox("Choose GPU or CPU automatically")
+        self.tooth_device_auto.setToolTip(
+            "At startup the app checks the graphics card and uses it for tooth recognition only if it works. "
+            "Otherwise recognition runs on the CPU."
+        )
+        self.tooth_device_auto.setChecked(True)
+        self.tooth_device_auto.toggled.connect(self._tooth_device_auto_changed)
+        self.tooth_device_label = QLabel("Not checked yet")
+        self.tooth_device_label.setWordWrap(True)
+        self.gpu_status = None
+        self.gpu_status_ready.connect(self._on_gpu_status)
         self.tooth_gpu_face_limit = ScrollSafeSpinBox()
         self.tooth_gpu_face_limit.setRange(DEFAULT_TOOTH_FACE_LIMIT, MAX_GPU_TOOTH_FACE_LIMIT)
         self.tooth_gpu_face_limit.setValue(DEFAULT_TOOTH_FACE_LIMIT)
@@ -1460,7 +1473,9 @@ class MainWindow(QMainWindow):
         cut_form.addRow("Trim amount / כמות חיתוך", self.trim_amount)
         cut_form.addRow("Cut height / גובה חיתוך ידני", self.cut_height)
         cut_form.addRow(self.smart_cleanup)
+        tooth_form.addRow(self.tooth_device_auto)
         tooth_form.addRow(self.tooth_gpu)
+        tooth_form.addRow("Device in use / מעבד בשימוש", self.tooth_device_label)
         tooth_form.addRow("GPU triangles / משולשים", self.tooth_gpu_face_limit)
         self.recognition_triangle_label = QLabel()
         self.recognition_triangle_label.setWordWrap(True)
@@ -4583,6 +4598,9 @@ class MainWindow(QMainWindow):
             self.settings_store.value("batch_review_exceptions_only", True, type=bool)
         )
         self.tooth_gpu.setChecked(self.settings_store.value("tooth_gpu", False, type=bool))
+        self.tooth_device_auto.setChecked(self.settings_store.value("tooth_device_auto", True, type=bool))
+        if (saved := GpuStatus.from_json(self.settings_store.value("gpu_status", "", type=str))) is not None:
+            self._on_gpu_status(saved, remember=False)
         self.tooth_gpu_face_limit.setValue(self.settings_store.value(
             "tooth_gpu_face_limit", DEFAULT_TOOTH_FACE_LIMIT, type=int,
         ))
@@ -4660,6 +4678,7 @@ class MainWindow(QMainWindow):
         self.settings_store.setValue("auto_approve_verified_cut", self.auto_approve_verified_cut.isChecked())
         self.settings_store.setValue("batch_review_exceptions_only", self.batch_review_exceptions_only.isChecked())
         self.settings_store.setValue("tooth_gpu", self.tooth_gpu.isChecked())
+        self.settings_store.setValue("tooth_device_auto", self.tooth_device_auto.isChecked())
         self.settings_store.setValue("tooth_gpu_face_limit", self.tooth_gpu_face_limit.value())
         self.settings_store.setValue("allow_thinner_wall", self.allow_thinner_wall.isChecked())
         self.settings_store.setValue("show_process_preview", self.show_process_preview.isChecked())
@@ -4706,7 +4725,8 @@ class MainWindow(QMainWindow):
         self.auto_gingival_margin.setEnabled(tooth_based)
         self.auto_approve_verified_cut.setEnabled(tooth_based)
         self.gingival_margin.setEnabled(tooth_based and not self.auto_gingival_margin.isChecked())
-        self.tooth_gpu.setEnabled(tooth_based)
+        self.tooth_device_auto.setEnabled(tooth_based)
+        self.tooth_gpu.setEnabled(tooth_based and not self.tooth_device_auto.isChecked())
         self.tooth_gpu_face_limit.setEnabled(tooth_based and self.tooth_gpu.isChecked())
         self.allow_thinner_wall.setEnabled(tooth_based and self.model_type.currentData() == "Hollow")
         self.auto_trim.setEnabled(not tooth_based)
@@ -10158,7 +10178,56 @@ class MainWindow(QMainWindow):
             f"{format_recognition_triangles(counts)} triangles" if counts else "—"
         )
 
+    def _start_gpu_detection(self):
+        """Check the graphics card in the background; the result arrives through gpu_status_ready."""
+        from threading import Thread
+
+        self.tooth_device_label.setText("Checking the graphics card…")
+
+        def run():
+            try:
+                status = detect_gpu()
+            except Exception as error:  # the check must never stop the app
+                logging.getLogger(__name__).exception("Graphics card check failed")
+                status = GpuStatus(False, "none", detail=str(error))
+            self.gpu_status_ready.emit(status)
+
+        Thread(target=run, name="gpu-detect", daemon=True).start()
+
+    @Slot(object)
+    def _on_gpu_status(self, status, remember=True):
+        self.gpu_status = status
+        if remember:
+            self.settings_store.setValue("gpu_status", status.to_json())
+            logging.getLogger(__name__).info("Graphics card check: %s %s", status.summary(), status.detail)
+        self._show_gpu_status()
+        if self.tooth_device_auto.isChecked():
+            self.tooth_gpu.setChecked(status.usable and gpu_failure() is None)
+
+    def _show_gpu_status(self):
+        status = self.gpu_status
+        if gpu_failure() is not None:
+            text = "The graphics card failed during tooth recognition. Recognition runs on the CPU (slower)."
+        elif status is None:
+            text = "Not checked yet"
+        else:
+            text = status.summary()
+        if not self.tooth_device_auto.isChecked():
+            text = f"{text}\nManual choice: {'GPU' if self.tooth_gpu.isChecked() else 'CPU'}"
+        self.tooth_device_label.setText(text)
+        self.tooth_device_label.setToolTip(status.detail if status is not None else "")
+
+    @Slot(bool)
+    def _tooth_device_auto_changed(self, checked):
+        if checked and self.gpu_status is not None:
+            self.tooth_gpu.setChecked(self.gpu_status.usable and gpu_failure() is None)
+        self._trim_mode_changed(checked)
+        self._show_gpu_status()
+
     def _show_recognition_progress(self, message):
+        if "GPU tooth recognition failed" in message and self.tooth_device_auto.isChecked():
+            self.tooth_gpu.setChecked(False)
+            self._show_gpu_status()
         count = recognition_triangle_count(message)
         if count is not None and count not in self.recognition_counts:
             self._show_recognition_counts([*self.recognition_counts, count])
@@ -11666,6 +11735,7 @@ def main(app=None, splash=None, background=False) -> None:
                 splash.finish(window)
             else:
                 window.show()
+            QTimer.singleShot(2500, window._start_gpu_detection)
             if not background:
                 QTimer.singleShot(1500, window._show_background_report)
                 QTimer.singleShot(12000, window._auto_update_check)
