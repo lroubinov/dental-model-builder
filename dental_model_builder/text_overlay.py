@@ -42,7 +42,7 @@ class DocumentOverlay(QObject):
         self._actor.SetTexture(self._texture)
         self._actor.PickableOff()
         self._actor.SetVisibility(False)
-        self._layer.AddActor2D(self._actor)
+        self._layer.AddViewProp(self._actor)
         self._observer = self._window.AddObserver("StartEvent", self._draw)
 
     def detach(self):

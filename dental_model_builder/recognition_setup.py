@@ -1,5 +1,6 @@
 """Provision the tested Windows recognition runtime independently of the GUI."""
 from contextlib import contextmanager
+from functools import lru_cache
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -18,15 +19,27 @@ WEIGHTS_SHA256 = "9fa232d2eca9bf7bf6b6e7b03d48828d14f9369448e5ea7bfeb574474daabd
 WHEEL = ("https://imagemindanalytics.github.io/pytorch3d-wheels/simple/pytorch3d/"
          "pytorch3d-0.7.9%2Bpt2110cu126-cp313-cp313-win_amd64.whl"
          "#sha256=c949ddb706bc980e6f5306ca8db38627721656f0cd49f72d018a21ce487c215d")
+WHEEL_CUDA128 = ("https://imagemindanalytics.github.io/pytorch3d-wheels/simple/pytorch3d/"
+                 "pytorch3d-0.7.9%2Bpt2110cu128-cp313-cp313-win_amd64.whl"
+                 "#sha256=1384179c03815953d2e0cf9557a09503e3e24d3816bc5a70198ec13bceec9622")
+
+
+@lru_cache(maxsize=1)
+def cuda128_required():
+    from .gpu_detect import driver_cuda_capability
+
+    capability = driver_cuda_capability()
+    return capability is not None and capability[0] == 12  # This wheel includes sm_120.
 
 
 def runtime_root():
     if override := os.environ.get("DENTALMODELSEG_HOME"):
-        return Path(override).resolve()
-    project = Path(__file__).resolve().parents[1] / ".runtime-cache"
-    if (project / "DentalModelSeg" / "dentalmodelseg-official.pt").is_file():
-        return project
-    return data_root() / "recognition"
+        root = Path(override).resolve()
+    else:
+        project = Path(__file__).resolve().parents[1] / ".runtime-cache"
+        root = project if (project / "DentalModelSeg" / "dentalmodelseg-official.pt").is_file() else data_root() / "recognition"
+    # Keep the existing environment usable while the new packages install.
+    return root / "cuda128" if os.name == "nt" and cuda128_required() else root
 
 
 @contextmanager
@@ -69,18 +82,25 @@ def ensure_runtime(root, progress):
 
             partial = model.with_suffix(".download")
             try:
+                cuda128 = root.name == "cuda128"
+                backend = "cu128" if cuda128 else "cu126"
                 run([sys.executable, "-m", "venv", str(env_path)])
                 pip = [str(python), "-m", "pip", "install", "--disable-pip-version-check", "--no-cache-dir"]
                 progress("Downloading PyTorch for tooth recognition (first installation)", 37)
-                run([*pip, "--index-url", "https://download.pytorch.org/whl/cu126",
-                     "torch==2.11.0+cu126", "torchvision==0.26.0+cu126"])
+                run([*pip, "--index-url", f"https://download.pytorch.org/whl/{backend}",
+                     f"torch==2.11.0+{backend}", f"torchvision==0.26.0+{backend}"])
                 progress("Installing ShapeAXI and PyTorch3D for Windows", 38)
-                run([*pip, WHEEL, "shapeaxi==2.0.3", "monai==1.5.2", "setuptools==78.1.0"])
+                run([*pip, WHEEL_CUDA128 if cuda128 else WHEEL,
+                     "shapeaxi==2.0.3", "monai==1.5.2", "setuptools==78.1.0"])
                 # Loading torch first registers its Windows DLLs before PyTorch3D loads.
                 run([str(python), "-c", "import torch; from pytorch3d import _C; from shapeaxi import dental_model_seg"])
                 progress("Downloading and checking DentalModelSeg weights", 39)
-                with urlopen(WEIGHTS, timeout=90) as response, partial.open("wb") as target:
-                    shutil.copyfileobj(response, target)
+                previous = root.parent / "DentalModelSeg" / model.name
+                if cuda128 and previous.is_file() and sha256(previous.read_bytes()).hexdigest() == WEIGHTS_SHA256:
+                    shutil.copyfile(previous, partial)
+                else:
+                    with urlopen(WEIGHTS, timeout=90) as response, partial.open("wb") as target:
+                        shutil.copyfileobj(response, target)
                 if sha256(partial.read_bytes()).hexdigest() != WEIGHTS_SHA256:
                     raise ValueError("The downloaded recognition weights failed their checksum.")
                 partial.replace(model)

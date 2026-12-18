@@ -8,7 +8,6 @@ import json
 import os
 import sys
 import sqlite3
-import tempfile
 import time
 from dataclasses import asdict, replace
 from io import BytesIO
@@ -945,43 +944,74 @@ class MainWindow(QMainWindow):
 
     def _check_for_app_update(self, silent=False):
         """Ask GitHub for the latest release. `silent` is the automatic check: it only speaks up for a new version."""
-        from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
+        from urllib.request import Request, urlopen
+
         from . import __version__
 
-        if getattr(self, "_update_reply", None) is not None:
+        if getattr(self, "_update_check_timer", None) is not None:
+            if not silent:
+                self._update_check_silent = False
             return
-        if not hasattr(self, "_update_network"):
-            self._update_network = QNetworkAccessManager(self)
-        request = QNetworkRequest(QUrl(f"https://api.github.com/repos/{self.UPDATE_PROJECT}/releases/latest"))
-        request.setTransferTimeout(10000)
-        reply = self._update_network.get(request)
-        self._update_reply = reply
+
+        def fetch_release():
+            request = Request(
+                f"https://api.github.com/repos/{self.UPDATE_PROJECT}/releases/latest",
+                headers={"User-Agent": "DentalModelBuilder", "Accept": "application/vnd.github+json"},
+            )
+            with urlopen(request, timeout=15) as response:
+                return json.load(response)
+
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="update-check")
+        future = pool.submit(fetch_release)
+        pool.shutdown(wait=False)
+        timer = QTimer(self)
+        self._update_check_timer = timer
+        self._update_check_silent = silent
 
         def finished():
-            self._update_reply = None
+            if not future.done():
+                return
+            timer.stop()
+            timer.deleteLater()
+            self._update_check_timer = None
+            silent = self._update_check_silent
             try:
-                release = json.loads(bytes(reply.readAll()))
+                release = future.result()
                 tag = release.get("tag_name", "")
                 version = tuple(map(int, tag.removeprefix("v").split(".")))
                 installed = tuple(map(int, __version__.split(".")))
                 asset = next((a for a in release.get("assets", []) if a.get("name") == self.UPDATE_ASSET), None)
-                if len(version) != 3 or asset is None:
-                    raise ValueError("The release has no Windows installer.")
-            except (ValueError, TypeError, AttributeError):
+                if len(version) != 3:
+                    raise ValueError("GitHub returned an invalid release version.")
+                if version > installed and not (asset and asset.get("browser_download_url")):
+                    raise ValueError("The latest release has no Windows installer.")
+            except (OSError, ValueError, TypeError, AttributeError) as error:
                 if not silent:
-                    QMessageBox.information(self, "עדכונים", "לא ניתן לבדוק כרגע אם קיים מתקין חדש.")
+                    self._offer_update_page(
+                        self._t("Could not check for updates."), str(error),
+                        f"https://github.com/{self.UPDATE_PROJECT}/releases",
+                    )
             else:
                 if version <= installed:
                     if not silent:
                         QMessageBox.information(self, "עדכונים", f"הגרסה המותקנת עדכנית ({__version__}).")
                 else:
-                    self._offer_update(tag, asset.get("browser_download_url", ""))
-            finally:
-                reply.deleteLater()
+                    self._offer_update(tag, asset.get("browser_download_url", ""), asset.get("size"))
+        timer.timeout.connect(finished)
+        timer.start(100)
 
-        reply.finished.connect(finished)
+    def _offer_update_page(self, message, details, page):
+        box = QMessageBox(self)
+        box.setWindowTitle(self._t("Updates"))
+        box.setText(message)
+        box.setInformativeText(details)
+        open_page = box.addButton(self._t("Open the download page"), QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.exec()
+        if box.clickedButton() is open_page:
+            QDesktopServices.openUrl(QUrl(page))
 
-    def _offer_update(self, tag, download_url):
+    def _offer_update(self, tag, download_url, size):
         page = f"https://github.com/{self.UPDATE_PROJECT}/releases/tag/{tag}"
         box = QMessageBox(self)
         box.setWindowTitle(self._t("עדכונים"))
@@ -993,40 +1023,52 @@ class MainWindow(QMainWindow):
         if box.clickedButton() is open_page:
             QDesktopServices.openUrl(QUrl(page))
         elif box.clickedButton() is install:
-            self._download_and_run_installer(download_url, page)
+            self._download_and_run_installer(download_url, page, size)
 
-    def _download_and_run_installer(self, url, page):
+    def _download_and_run_installer(self, url, page, size):
         """Download the installer from this project's GitHub release, then start it on the user's confirmation."""
-        from PySide6.QtNetwork import QNetworkRequest
+        from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 
         prefix = f"https://github.com/{self.UPDATE_PROJECT}/releases/download/"
         if not url.startswith(prefix):
             QDesktopServices.openUrl(QUrl(page))
             return
-        target = Path(tempfile.gettempdir()) / self.UPDATE_ASSET
+        if getattr(self, "_update_download", None) is not None:
+            return
+        if not hasattr(self, "_update_network"):
+            self._update_network = QNetworkAccessManager(self)
         request = QNetworkRequest(QUrl(url))
+        request.setRawHeader(b"User-Agent", b"DentalModelBuilder")
+        request.setTransferTimeout(60000)
         request.setAttribute(QNetworkRequest.Attribute.RedirectPolicyAttribute,
                              QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy)
         reply = self._update_network.get(request)
+        self._update_download = reply
         self.statusBar().showMessage(self._t("Downloading the update…"))
 
         def done():
             try:
+                if reply.error():
+                    raise OSError(reply.errorString())
                 data = bytes(reply.readAll())
-                if reply.error() or len(data) < 1_000_000:
-                    raise OSError(reply.errorString() or "The download is incomplete.")
+                if not data.startswith(b"MZ") or (isinstance(size, int) and len(data) != size):
+                    raise OSError(self._t("The downloaded installer is incomplete or invalid."))
+                target = Path(mkdtemp(prefix="DentalModelBuilder-update-")) / self.UPDATE_ASSET
                 target.write_bytes(data)
             except OSError as error:
-                QMessageBox.warning(self, self._t("עדכונים"), f"{self._t('The update could not be downloaded.')} {error}")
+                self._offer_update_page(self._t("The update could not be downloaded."), str(error), page)
                 return
             finally:
+                self._update_download = None
+                self.statusBar().clearMessage()
                 reply.deleteLater()
             if QMessageBox.question(self, self._t("עדכונים"), self._t(
                     "The installer was downloaded. Close the application and run it now?")) == QMessageBox.StandardButton.Yes:
-                if QProcess.startDetached(str(target), []):
+                started, _pid = QProcess.startDetached(str(target), [])
+                if started:
                     self.close()
                 else:
-                    QMessageBox.warning(self, self._t("עדכונים"), str(target))
+                    self._offer_update_page(self._t("Could not start the installer."), str(target), page)
 
         reply.finished.connect(done)
 
@@ -1078,7 +1120,6 @@ class MainWindow(QMainWindow):
         view_menu = self.menuBar().addMenu("View")
         settings_menu = self.menuBar().addMenu("Settings")
         settings_menu.addAction("Language…", self._choose_ui_language)
-        settings_menu.addAction("Check for updates now…", lambda: self._check_for_app_update())
         self.auto_update_action = settings_menu.addAction("Check for updates automatically")
         self.auto_update_action.setCheckable(True)
         self.auto_update_action.setChecked(self.settings_store.value("auto_update", True, type=bool))
@@ -1093,6 +1134,7 @@ class MainWindow(QMainWindow):
         settings_menu.addAction("Export settings… / הגדרות ייצוא (שם קובץ, Slicer)", self._show_export_settings)
         help_menu = self.menuBar().addMenu("Help")
         help_menu.addAction("Help…", self._show_help)
+        help_menu.addAction("Check for updates…", lambda: self._check_for_app_update())
         help_menu.addAction("About…", self._show_about)
         overlay_action = view_menu.addAction("Show patient and file name / הצג שם מטופל וקובץ")
         overlay_action.setCheckable(True)
@@ -2075,9 +2117,9 @@ class MainWindow(QMainWindow):
         text.setWordWrap(True)
         text.setContentsMargins(24, 8, 24, 0)
         layout.addWidget(text)
-        close = QPushButton(self._t("Close"))
-        close.clicked.connect(dialog.accept)
-        layout.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
         splash.deleteLater()
         dialog.exec()
 

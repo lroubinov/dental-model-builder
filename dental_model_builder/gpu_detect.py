@@ -83,8 +83,8 @@ def gpu_pythonpath(root: Path) -> str | None:
     return str(source) if any((source / "pytorch3d").glob("_C*.pyd")) else None
 
 
-def _driver_gpu():
-    """Name and memory of the first NVIDIA card from the driver tool, or None."""
+def _query_driver(fields):
+    """Read the requested fields for the first NVIDIA card."""
     tool = shutil.which("nvidia-smi")
     if tool is None and os.name == "nt":
         candidate = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "nvidia-smi.exe"
@@ -93,14 +93,30 @@ def _driver_gpu():
         return None
     try:
         done = subprocess.run(
-            [tool, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            [tool, f"--query-gpu={fields}", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=20, errors="replace",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    line = next((row for row in done.stdout.splitlines() if row.strip()), "")
-    if done.returncode != 0 or not line:
+    if done.returncode != 0:
+        return None
+    return next((row.strip() for row in done.stdout.splitlines() if row.strip()), None)
+
+
+def driver_cuda_capability():
+    """Compute capability of the first NVIDIA card, reported by its driver."""
+    line = _query_driver("compute_cap")
+    major, dot, minor = (line or "").partition(".")
+    if dot and major.isdecimal() and minor.isdecimal():
+        return int(major), int(minor)
+    return None
+
+
+def _driver_gpu():
+    """Name and memory of the first NVIDIA card from the driver tool, or None."""
+    line = _query_driver("name,memory.total")
+    if line is None:
         return None
     name, _, memory = line.partition(",")
     try:

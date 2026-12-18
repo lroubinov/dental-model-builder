@@ -55,6 +55,7 @@ begin
     end;
   end;
   ExtractTemporaryFile(Wheel);
-  if not Exec(Runtime + '\Scripts\python.exe', '-m pip install --upgrade "' + ExpandConstant('{tmp}\') + Wheel + '"', '', SW_SHOW, ewWaitUntilTerminated, Code) or (Code <> 0) then
+  if not Exec(Runtime + '\Scripts\python.exe', '-m pip install --upgrade "' + ExpandConstant('{tmp}\') + Wheel +
+    '" "vtk==9.6.2" "pyvista==0.48.4" "PySide6==6.11.2"', '', SW_SHOW, ewWaitUntilTerminated, Code) or (Code <> 0) then
     Result := 'Dependency installation failed. Check your Internet connection and run Setup again.';
 end;
