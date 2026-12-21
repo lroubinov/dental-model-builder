@@ -556,6 +556,7 @@ MORE_TEMPLATES = {
     'Starting with the last successful cut ({})': 'מתחיל מהחיתוך המוצלח האחרון ({})',
     'Trying {} from saved tooth recognition': 'מנסה {} מזיהוי שיניים שמור',
     'Requested height was limited automatically to {} mm to avoid an excessively tall base.': 'הגובה המבוקש הוגבל אוטומטית ל־{} מ״מ כדי למנוע בסיס גבוה מדי.',
+    'Loose tissue beside a tooth was trimmed to repair the cut edge. Check the gum there.': 'רקמה רפויה ליד שן קוצצה כדי לתקן את קו החיתוך. בדקו את החניכיים שם.',
     'Batch review required because {}.': 'נדרשת סקירת Batch כי {}.',
     'The model was built with a fixed {} mm alternative.': 'המודל נבנה עם חלופה קבועה של {} מ״מ.',
     'Used the previously validated {} mm cut as the starting margin.': 'נעשה שימוש בחיתוך של {} מ״מ שאומת בעבר כשוליים התחלתיים.',

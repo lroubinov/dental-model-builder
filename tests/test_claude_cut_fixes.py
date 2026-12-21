@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 import trimesh
 from shapely.geometry import box
 
@@ -55,3 +56,46 @@ def test_connected_arch_is_not_changed():
 def test_robust_union_matches_plain_union():
     shapes = np.array([box(0, 0, 2, 2), box(1, 1, 3, 3)], dtype=object)
     assert robust_union(shapes, 0.01).area == 7.0
+
+
+def _run_with_fold(monkeypatch, fold, *, succeeds_with, **options):
+    """Run the cut attempts with a fold in the rim; the build passes only for the given repair."""
+    from dental_model_builder import tooth_based
+    from dental_model_builder.pipeline import DentalModelPipeline, ModelSettings
+    from experiments.build_trimmed_scan_base import ProjectedSeamError
+
+    scan = _strip()
+    attempts = []
+
+    def trim(source, settings, progress, *, local_seam_center, strong_seam_repair, trim_cache, **kwargs):
+        attempts.append("strong" if strong_seam_repair else "plain" if local_seam_center is None else "local")
+        trim_cache.supported_crowns = 12
+        return scan, scan.copy(), np.array([[0., 0., 0.]]), []
+
+    def build(trimmed, protected, settings, progress):
+        if attempts[-1] != succeeds_with:
+            raise ProjectedSeamError("The cut edge overlaps itself.", np.array(fold))
+        return trimesh.creation.box(), []
+
+    monkeypatch.setattr(tooth_based, "trim_by_teeth", trim)
+    monkeypatch.setattr(tooth_based, "finish_tooth_model", build)
+    result = DentalModelPipeline().run(
+        scan, ModelSettings(gingival_margin_auto=True, smart_cleanup=False, **options),
+        prepared_scan=(scan, scan), tooth_recognition=(object(), None, []),
+    )
+    return attempts, result
+
+
+@pytest.mark.parametrize("options", [{"batch_review_exceptions_only": True}, {"auto_approve_verified_cut": True}])
+def test_fold_against_a_tooth_uses_the_strong_repair_last_and_asks_for_review(monkeypatch, options):
+    attempts, result = _run_with_fold(monkeypatch, [1., 0., 0.], succeeds_with="strong", **options)
+    assert attempts == ["plain"] * 5 + ["strong"]
+    assert result.review_required and not result.auto_approved
+    assert any("Loose tissue beside a tooth" in warning for warning in result.warnings)
+
+
+@pytest.mark.parametrize("kind", ["plain", "local"])
+def test_strong_repair_is_not_used_when_an_existing_attempt_works(monkeypatch, kind):
+    attempts, result = _run_with_fold(monkeypatch, [9., 0., 0.], succeeds_with=kind)
+    assert attempts[-1] == kind and "strong" not in attempts
+    assert not any("Loose tissue" in warning for warning in result.warnings)

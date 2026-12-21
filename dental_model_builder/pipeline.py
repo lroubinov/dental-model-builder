@@ -2530,6 +2530,7 @@ class DentalModelPipeline:
             candidates = deque([(settings, True, None)])
             repairs = deque()
             drafts = deque()
+            last_resort = deque()
             seam_margin = None
             if tooth_recognition is not None:
                 recognition, missing_crowns, coverage_notices = tooth_recognition
@@ -2582,8 +2583,11 @@ class DentalModelPipeline:
             failures = []
             last_trimmed = None
             located_failure = None
-            while candidates or repairs or drafts:
-                attempt, protect_possible_tooth, local_center = (candidates or repairs or drafts).popleft()
+            while candidates or repairs or drafts or last_resort:
+                strong_repair = not (candidates or repairs or drafts)
+                attempt, protect_possible_tooth, local_center = (
+                    candidates or repairs or drafts or last_resort
+                ).popleft()
                 if (attempt is seam_margin and local_center is None
                         and not any(isinstance(error, recoverable_cut_errors) for _, error in failures)):
                     continue
@@ -2592,7 +2596,7 @@ class DentalModelPipeline:
                 if not protect_possible_tooth:
                     label += " review draft"
                 if local_center is not None:
-                    label += " local seam repair"
+                    label += " strong local seam repair" if strong_repair else " local seam repair"
                 if failures:
                     self.progress(f"Trying {label} from saved tooth recognition", 58)
                 attempt_trimmed = None
@@ -2601,7 +2605,7 @@ class DentalModelPipeline:
                         scan_orientation, attempt, self.progress, preview=self.process_preview,
                         recognition=recognition, missing_crowns=missing_crowns,
                         protect_possible_tooth=protect_possible_tooth, trim_cache=trim_cache,
-                        local_seam_center=local_center,
+                        local_seam_center=local_center, strong_seam_repair=strong_repair,
                     )
                     last_trimmed = trimmed
                     attempt_trimmed = trimmed
@@ -2612,6 +2616,10 @@ class DentalModelPipeline:
                     if attempt_trimmed is not None and points is not None:
                         located_failure = (attempt_trimmed, points, f"{label} — {exc}")
                         if (isinstance(exc, recoverable_cut_errors) and local_center is None
+                                and protect_possible_tooth and 0 < len(points) <= 8):
+                            # Runs only after every other attempt has failed.
+                            last_resort.append((attempt, True, np.array(points)))
+                        if (isinstance(exc, recoverable_cut_errors) and local_center is None
                                 and protect_possible_tooth and 0 < len(points) <= 8 and len(protected)
                                 and np.all(cKDTree(protected).query(points)[0] > 2.5)):
                             centers = points[0] if len(points) == 1 else points
@@ -2621,7 +2629,9 @@ class DentalModelPipeline:
                             else:
                                 repairs.append(repair)
                     continue
-                if local_center is not None:
+                if strong_repair:
+                    notices.append("Loose tissue beside a tooth was trimmed to repair the cut edge. Check the gum there.")
+                elif local_center is not None:
                     notices.append("The gingival margin was shortened locally to repair the cut edge.")
                 elif failures and attempt.gingival_margin_auto:
                     notices.append("The automatic margin passed after retrying the previous successful cut.")
@@ -2656,7 +2666,7 @@ class DentalModelPipeline:
                     attempt.gingival_margin_auto and fixed_fallback is None,
                     attempt.gingival_margin_mm if fixed_fallback is None else fixed_fallback,
                     protect_possible_tooth,
-                    local_center.copy() if local_center is not None else None,
+                    local_center.copy() if local_center is not None and not strong_repair else None,
                 )
                 result.margin_edit_source = source
                 result.margin_edit_source_hash = hash(source)
@@ -2685,6 +2695,8 @@ class DentalModelPipeline:
                     not protect_possible_tooth or trim_cache.suspect is None or not trim_cache.suspect.any()
                 ):
                     exceptions.append("a possible unlabeled tooth could not be protected by the cut")
+                if strong_repair:
+                    exceptions.append("loose tissue beside a tooth was trimmed to complete the cut")
                 if not final.is_volume or result.report.components != 1:
                     exceptions.append("the printable mesh did not pass closure and connectivity checks")
                 result.review_required = bool(exceptions)
@@ -2694,7 +2706,7 @@ class DentalModelPipeline:
                 else:
                     result.warnings.append("Batch automatically approved after validating the cut and printable mesh.")
             elif getattr(settings, "auto_approve_verified_cut", False) and not settings.engrave_name:
-                uncertain = (missing_crowns is not None or not protect_possible_tooth
+                uncertain = (missing_crowns is not None or not protect_possible_tooth or strong_repair
                              or trim_cache.hard_review or trim_cache.supported_crowns < 6
                              or bool(final.metadata.get("scan_openings_for_review")))
                 report = result.report

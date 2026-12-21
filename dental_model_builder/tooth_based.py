@@ -353,6 +353,7 @@ class ToothTrimCache:
 def trim_by_teeth(
     scan, settings, progress, *, preview=None, recognition=None, missing_crowns=None,
     protect_possible_tooth=True, trim_cache=None, local_seam_center=None,
+    strong_seam_repair=False,
 ):
     if trim_cache is None:
         trim_cache = ToothTrimCache()
@@ -457,13 +458,15 @@ def trim_by_teeth(
         progress("Shortening the gingival margin locally near the failed cut edge", 60)
         centers = np.atleast_2d(local_seam_center)[:, :2]
         aligned_xy = trimesh.transform_points(oriented.vertices, rotation)[:, :2]
-        radial = cKDTree(centers).query(aligned_xy)[0] / 4.5
-        room = 2.2 if settings.gingival_margin_auto else max(0.0, threshold - 3.35)
-        reduction = min(2.2, room) * np.maximum(0, 1 - radial**2) ** 2
+        # The strong repair is the last resort for loose tissue scanned against a tooth.
+        radius, limit, floor = (6.0, 4.0, 1.0) if strong_seam_repair else (4.5, 2.2, 3.35)
+        radial = cKDTree(centers).query(aligned_xy)[0] / radius
+        room = limit if settings.gingival_margin_auto else max(0.0, threshold - floor)
+        reduction = min(limit, room) * np.maximum(0, 1 - radial**2) ** 2
         reduction[validation_score >= 0.5] = 0
         if preview_mesh is not None:
             labels = np.asarray(prediction.point_data["DentalModelSegLabel"]).ravel()
-            in_region = cKDTree(centers).query(preview_mesh.points[:, :2])[0] < 4.5
+            in_region = cKDTree(centers).query(preview_mesh.points[:, :2])[0] < radius
             in_region &= (labels < 1) | (labels > 32)
             review = in_region if review is None else review | in_region
         return field + reduction
