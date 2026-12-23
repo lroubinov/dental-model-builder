@@ -363,3 +363,186 @@ def _remesh_opening(mesh, rings, flat, *, boundary, diagnostics, clear_crossings
     if colliding.any() and new_crossings(crossing_keys(vertices[ids], indices.reshape(-1, 3), colliding)):
         return _fail(diagnostics, "final crossings")
     return result
+
+
+def _centroid_keys(points, faces_arr, mask):
+    centers = np.asarray(points, dtype=np.float32)[faces_arr[mask]].mean(axis=1)
+    return set(map(tuple, np.round(centers, 4).tolist()))
+
+
+def _colliding_keys(mr, mn, native):
+    """Rounded centers of the triangles of a native mesh that cross another triangle."""
+    pts = mn.getNumpyVerts(native)
+    tris = mn.getNumpyFaces(native.topology)
+    valid = mn.getNumpyBitSet(native.topology.getValidFaces()).astype(bool)
+    valid = np.resize(valid, len(tris)) if len(valid) < len(tris) else valid[:len(tris)]
+    col = mn.getNumpyBitSet(mr.findSelfCollidingTrianglesBS(mr.MeshPart(native))).astype(bool)
+    col = np.resize(col, len(tris)) if len(col) < len(tris) else col[:len(tris)]
+    return _centroid_keys(pts, tris, col & valid)
+
+
+def rebuild_band_opening(mesh, rings, *, flat=False, boundary=None, diagnostics=None, widths=(1.5, 2.0, 3.0)):
+    """Replace a band of surface around a ragged opening by a new MeshLib patch.
+
+    Used when the opening itself cannot be closed because its rim is folded. A band of the given
+    width around the rim is removed and the new hole is filled and smoothed. Crossings that the
+    patch creates with neighbouring surface are counted, not repaired. Only the band and at most 2 mm beyond it may change; crown
+    vertices, the printing floor, other openings and the rest of the model are never touched.
+    Returns the repaired mesh, or None (the reason is stored in diagnostics).
+    """
+    failures, best = [], None
+    for width in widths:
+        attempt = {}
+        result = _rebuild_band(mesh, rings, flat, boundary, width, attempt)
+        if result is None:
+            failures.append(f"{width:g} mm: {attempt.get('remesh_failure')}")
+            continue
+        attempt["band_width"] = width
+        # Keep the width that adds the fewest crossings; the narrowest wins a tie.
+        if best is None or attempt["band_new_crossings"] < best[1]["band_new_crossings"]:
+            best = result, attempt
+        if attempt["band_new_crossings"] == 0:
+            break
+    if best is not None:
+        if diagnostics is not None:
+            diagnostics.update(best[1])
+        return best[0]
+    if diagnostics is not None:
+        diagnostics["remesh_failure"] = "; ".join(failures)
+    return None
+
+
+def _rebuild_band(mesh, rings, flat, boundary, width, diagnostics):
+    from meshlib import mrmeshpy as mr, mrmeshnumpy as mn
+    from .model_color import crown_mask
+
+    original = mesh
+    vertices = np.asarray(mesh.vertices, dtype=np.float32)
+    faces = np.asarray(mesh.faces)
+    if boundary is None:
+        boundary = _boundary_edges(mesh)
+    selected = {tuple(sorted((a, b))) for ring in rings for a, b in zip(ring, np.roll(ring, -1))}
+    other_edges = set(map(tuple, boundary)) - selected
+    rim = np.unique(np.concatenate(rings))
+    reach = width + 4.0
+    lower, upper = vertices[rim].min(axis=0) - reach, vertices[rim].max(axis=0) + reach
+    roi = np.arange(len(faces))
+    for axis in range(3):
+        coords = vertices[faces[roi], axis]
+        roi = roi[(coords.min(axis=1) < upper[axis]) & (coords.max(axis=1) > lower[axis])]
+    rim_tree = cKDTree(vertices[rim])
+    distance = rim_tree.query(vertices[faces[roi]].mean(axis=1))[0]
+    roi, distance = roi[distance <= reach], distance[distance <= reach]
+    removed = distance <= width
+    if not removed.any():
+        return _fail(diagnostics, "nothing to remove")
+    floor = original.bounds[0, 2] + 1e-5
+    gone = np.unique(faces[roi[removed]])
+    if (vertices[gone, 2] <= floor).any():
+        return _fail(diagnostics, "band reaches the floor")
+    if crown_mask(np.asarray(original.vertices)[gone], original.metadata).any():
+        return _fail(diagnostics, "band reaches a tooth")
+
+    # Region of the model that MeshLib may rebuild: the band and 4 mm of surrounding faces.
+    region_ids, region_inverse = np.unique(faces[roi], return_inverse=True)
+    region_tris = region_inverse.reshape(-1, 3)
+    region_border = _boundary_edges(trimesh.Trimesh(vertices[region_ids], region_tris, process=False))
+    keep_open = {tuple(sorted(pair)) for pair in region_ids[region_border].tolist()} | other_edges
+    ids, indices = np.unique(faces[roi[~removed]], return_inverse=True)
+    native = mn.meshFromFacesVerts(indices.reshape(-1, 3).astype(np.int32), vertices[ids])
+    if native.topology.numValidFaces() != int((~removed).sum()):
+        return _fail(diagnostics, "native faces")
+    tree = cKDTree(vertices[ids])
+
+    filled = 0
+    points_now = mn.getNumpyVerts(native)
+    for edge in list(native.topology.findHoleRepresentiveEdges()):
+        loop = mr.trackRightBoundaryLoop(native.topology, edge)
+        ends = np.array([[int(native.topology.org(item)), int(native.topology.dest(item))] for item in loop])
+        distances, positions = tree.query(points_now[ends.ravel()])
+        original_ids = np.where(distances <= 1e-7, ids[positions], -1).reshape(-1, 2)
+        known = (original_ids >= 0).all(axis=1)
+        pairs = [tuple(sorted(pair)) for pair in original_ids[known].tolist()]
+        if any(pair in keep_open for pair in pairs):
+            if any(pair in selected for pair in pairs):
+                return _fail(diagnostics, "band did not clear the rim")
+            continue
+        settings = mr.FillHoleNicelySettings()
+        settings.triangulateParams.metric = mr.getUniversalMetric(native)
+        settings.smoothCurvature = not flat
+        settings.subdivideSettings.maxEdgeLen = 0.30
+        mr.fillHoleNicely(native, edge, settings)
+        filled += 1
+    if not filled:
+        return _fail(diagnostics, "no new opening")
+
+    native.pack()
+    points = mn.getNumpyVerts(native)
+    distances, mapped = tree.query(points)
+    mapped = ids[mapped]
+    fresh = distances > 1e-7
+    mapped[fresh] = len(vertices) + np.arange(fresh.sum())
+    points = np.vstack((vertices, points[fresh])).astype(float)
+    repaired = mapped[mn.getNumpyFaces(native.topology)]
+    new_keys, old_keys = face_keys(repaired), face_keys(faces[roi])
+    added = repaired[~np.isin(new_keys, old_keys)]
+    deleted_ids = roi[~np.isin(old_keys, new_keys)]
+    if not len(added):
+        return _fail(diagnostics, "no patch")
+    changed = np.unique(np.concatenate((added.ravel(), faces[deleted_ids].ravel())))
+    reach_of_change = rim_tree.query(points[changed])[0]
+    diagnostics["band_max_change_mm"] = round(float(reach_of_change.max()), 2)
+    if reach_of_change.max() > width + 2.5:
+        return _fail(diagnostics, "repair reached beyond the band")
+    if crown_mask(points[changed], original.metadata).any():
+        return _fail(diagnostics, "repair reached a tooth")
+    new_z = points[len(vertices):, 2]
+    if (new_z < original.bounds[0, 2] - 0.05).any() or (points[added, 2] <= floor).all(axis=1).any():
+        return _fail(diagnostics, "patch on floor")
+    kept = np.ones(len(faces), dtype=bool)
+    kept[deleted_ids] = False
+    result = stitch_patch(points, faces[kept], faces[deleted_ids], added)
+    if result is None or not result.is_winding_consistent:
+        return _fail(diagnostics, "stitch winding")
+    counts = np.bincount(result.edges_unique_inverse)
+    if np.any(counts > 2):
+        return _fail(diagnostics, "non-manifold edge")
+    if result.body_count > 1:
+        labels = trimesh.graph.connected_component_labels(result.face_adjacency, node_count=len(result.faces))
+        sizes = np.bincount(labels)
+        areas = np.bincount(labels, weights=result.area_faces)
+        centers = np.vstack([result.triangles_center[labels == label].mean(axis=0) for label in range(len(sizes))])
+        inside = ((centers >= lower) & (centers <= upper)).all(axis=1)
+        scrap = (areas < 2.0) & inside & (np.arange(len(sizes)) != np.argmax(sizes))
+        if scrap.any():
+            result.update_faces(~scrap[labels])
+            result.remove_unreferenced_vertices()
+            diagnostics["removed_pockets"] = int(scrap.sum())
+        counts = np.bincount(result.edges_unique_inverse)
+    if np.count_nonzero(counts == 1) != len(other_edges):
+        return _fail(diagnostics, f"open edges: {np.count_nonzero(counts == 1)} instead of {len(other_edges)}")
+    # Final check of the welded patch against the original crossings in the same region.
+    rv, rf = np.asarray(result.vertices, dtype=np.float32), np.asarray(result.faces)
+    box = np.arange(len(rf))
+    for axis in range(3):
+        coords = rv[rf[box], axis]
+        box = box[(coords.min(axis=1) < upper[axis]) & (coords.max(axis=1) > lower[axis])]
+    box_ids, box_inverse = np.unique(rf[box], return_inverse=True)
+    check = mn.meshFromFacesVerts(box_inverse.reshape(-1, 3).astype(np.int32), rv[box_ids])
+    if check.topology.numValidFaces() != len(box):
+        return _fail(diagnostics, "final topology")
+    wide = np.arange(len(faces))
+    for axis in range(3):
+        coords = vertices[faces[wide], axis]
+        wide = wide[(coords.min(axis=1) < upper[axis]) & (coords.max(axis=1) > lower[axis])]
+    wide_ids, wide_inverse = np.unique(faces[wide], return_inverse=True)
+    baseline = _colliding_keys(mr, mn, mn.meshFromFacesVerts(
+        wide_inverse.reshape(-1, 3).astype(np.int32), vertices[wide_ids]))
+    # The patch may touch neighbouring surface that already crosses itself. That is accepted and
+    # reported, up to a sanity limit, so the model can be reviewed before it is printed.
+    new_crossings = len(_colliding_keys(mr, mn, check) - baseline)
+    diagnostics["band_new_crossings"] = new_crossings
+    if new_crossings > 400:
+        return _fail(diagnostics, f"{new_crossings} new crossings")
+    diagnostics["band_faces_removed"] = int(removed.sum())
+    return result

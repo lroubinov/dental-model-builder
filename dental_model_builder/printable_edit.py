@@ -955,9 +955,26 @@ def _build_hole_patch(mesh, rings, *, hollow, flat, boundary, loops):
             ), expected)
         except (ModelBuildError, ValueError):
             rebuilt = None
+        if rebuilt is not None:
+            rebuilt.metadata["crossing_clearance_repair"] = True
+            return rebuilt
+        # Folded rim that no repair can close without crossing: rebuild a band around it and
+        # accept the crossings that remain next to the cut, marking the model for review.
+        from .local_hole_fill import rebuild_band_opening
+
+        band = {}
+        try:
+            rebuilt = accept_remesh(rebuild_band_opening(
+                mesh, rings, flat=flat, boundary=boundary, diagnostics=band,
+            ), expected)
+        except (ModelBuildError, ValueError):
+            rebuilt = None
         if rebuilt is None:
             raise error
-        rebuilt.metadata["crossing_clearance_repair"] = True
+        rebuilt.metadata["band_rebuild"] = {
+            "width_mm": band.get("band_width"), "new_crossings": band.get("band_new_crossings", 0),
+            "max_change_mm": band.get("band_max_change_mm"),
+        }
         return rebuilt
 
 

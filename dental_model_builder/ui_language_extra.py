@@ -291,6 +291,8 @@ EXTRA = {
 }
 
 TEMPLATES = {
+    "The rim was folded, so a band of {} mm around the cut was rebuilt (largest change {} mm).": "השפה הייתה מקופלת, ולכן נבנתה מחדש רצועה של {} מ״מ סביב החיתוך (שינוי מרבי {} מ״מ).",
+    "{} crossing triangles were added, so check the model in the slicer before printing.": "נוספו {} משולשים חותכים, ולכן כדאי לבדוק את המודל ב־slicer לפני הדפסה.",
     'Merge {} Batches ({} models) into one Batch.': 'איחוד {} אצוות ({} מודלים) לאצווה אחת.',
     'Export {} ready': 'ייצא {} מוכנים',
     'Resume {} pending': 'המשך {} ממתינים',
