@@ -23,7 +23,7 @@ def _sphere_with_opening(radius=3.0):
 
 
 def _crown_cells(points):
-    cells = np.unique(np.floor(points / 0.25).astype("<i4"), axis=0)
+    cells = np.unique(np.rint(points * 4).astype("<i4"), axis=0)
     return base64.b64encode(zlib.compress(cells.tobytes())).decode()
 
 
@@ -41,19 +41,27 @@ def test_band_rebuild_closes_an_opening_and_changes_only_the_band():
     assert diagnostics["band_new_crossings"] == 0
 
 
-def test_band_rebuild_refuses_to_touch_a_tooth_next_to_the_opening():
+def test_band_rebuild_may_change_a_tooth_only_within_1_5_mm_of_the_opening():
     mesh, ring = _sphere_with_opening()
-    near = mesh.vertices[cKDTree(mesh.vertices[ring]).query(mesh.vertices)[0] < 3.5]
-    mesh.metadata["color_crown_cells"] = _crown_cells(near)
+    rim_tree = cKDTree(mesh.vertices[ring])
+    crown = mesh.vertices[rim_tree.query(mesh.vertices)[0] < 6.0]
+    mesh.metadata["color_crown_cells"] = _crown_cells(crown)
     diagnostics = {}
-    assert rebuild_band_opening(mesh, [ring], diagnostics=diagnostics, widths=(2.0,)) is None
-    assert "tooth" in diagnostics["remesh_failure"]
+    result = rebuild_band_opening(mesh, [ring], diagnostics=diagnostics, widths=(3.0,))
+    assert result is not None, diagnostics
+    assert result.is_volume and diagnostics["band_touches_tooth"]
+    is_crown = rim_tree.query(mesh.vertices)[0] < 6.0
+    moved = (cKDTree(result.vertices).query(mesh.vertices)[0] > 1e-5) & is_crown
+    assert moved.any()
+    assert rim_tree.query(mesh.vertices[moved])[0].max() <= 1.5 + 1e-6
 
 
 def test_band_rebuild_keeps_distant_teeth_exactly_in_place():
     mesh, ring = _sphere_with_opening()
     far = mesh.vertices[mesh.vertices[:, 2] < 5.0]
     mesh.metadata["color_crown_cells"] = _crown_cells(far)
-    result = rebuild_band_opening(mesh, [ring], widths=(2.0,))
+    diagnostics = {}
+    result = rebuild_band_opening(mesh, [ring], diagnostics=diagnostics, widths=(2.0,))
     assert result is not None
+    assert not diagnostics["band_touches_tooth"]
     assert cKDTree(result.vertices).query(far)[0].max() < 1e-5

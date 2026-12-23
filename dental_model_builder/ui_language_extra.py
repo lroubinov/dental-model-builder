@@ -1,6 +1,7 @@
 """Additional interface strings: English -> Hebrew. Every pair also translates back."""
 
 EXTRA = {
+    'The tooth surface was changed by up to 1.5 mm around the opening.': 'פני השן שונו עד 1.5 מ״מ סביב הפתח.',
     'Help': 'עזרה',
     'Help…': 'עזרה…',
     'About…': 'אודות…',

@@ -412,6 +412,9 @@ def rebuild_band_opening(mesh, rings, *, flat=False, boundary=None, diagnostics=
     return None
 
 
+TOOTH_CHANGE_MM = 1.5
+
+
 def _rebuild_band(mesh, rings, flat, boundary, width, diagnostics):
     from meshlib import mrmeshpy as mr, mrmeshnumpy as mn
     from .model_color import crown_mask
@@ -437,11 +440,21 @@ def _rebuild_band(mesh, rings, flat, boundary, width, diagnostics):
     if not removed.any():
         return _fail(diagnostics, "nothing to remove")
     floor = original.bounds[0, 2] + 1e-5
+    # A tooth may change only within TOOTH_CHANGE_MM of the rim: faces that touch a crown vertex
+    # farther away stay exactly as they are.
+    roi_vertices = np.unique(faces[roi])
+    crown = np.zeros(len(vertices), dtype=bool)
+    crown[roi_vertices] = crown_mask(np.asarray(original.vertices)[roi_vertices], original.metadata)
+    far_from_rim = np.zeros(len(vertices), dtype=bool)
+    far_from_rim[roi_vertices] = rim_tree.query(vertices[roi_vertices])[0] > TOOTH_CHANGE_MM
+    locked = crown & far_from_rim
+    removed = removed & ~locked[faces[roi]].any(axis=1)
+    if not removed.any():
+        return _fail(diagnostics, "nothing to remove")
     gone = np.unique(faces[roi[removed]])
     if (vertices[gone, 2] <= floor).any():
         return _fail(diagnostics, "band reaches the floor")
-    if crown_mask(np.asarray(original.vertices)[gone], original.metadata).any():
-        return _fail(diagnostics, "band reaches a tooth")
+    diagnostics["band_touches_tooth"] = bool(crown[gone].any())
 
     # Region of the model that MeshLib may rebuild: the band and 4 mm of surrounding faces.
     region_ids, region_inverse = np.unique(faces[roi], return_inverse=True)
@@ -494,7 +507,8 @@ def _rebuild_band(mesh, rings, flat, boundary, width, diagnostics):
     diagnostics["band_max_change_mm"] = round(float(reach_of_change.max()), 2)
     if reach_of_change.max() > width + 2.5:
         return _fail(diagnostics, "repair reached beyond the band")
-    if crown_mask(points[changed], original.metadata).any():
+    # Every locked tooth vertex must still exist at exactly its old position.
+    if not np.isin(roi_vertices[locked[roi_vertices]], repaired.ravel()).all():
         return _fail(diagnostics, "repair reached a tooth")
     new_z = points[len(vertices):, 2]
     if (new_z < original.bounds[0, 2] - 0.05).any() or (points[added, 2] <= floor).all(axis=1).any():

@@ -970,10 +970,12 @@ def _build_hole_patch(mesh, rings, *, hollow, flat, boundary, loops):
         except (ModelBuildError, ValueError):
             rebuilt = None
         if rebuilt is None:
+            if band.get("remesh_failure"):
+                raise CutClosureError(f"{error} Band rebuild: {band['remesh_failure']}.") from error
             raise error
         rebuilt.metadata["band_rebuild"] = {
             "width_mm": band.get("band_width"), "new_crossings": band.get("band_new_crossings", 0),
-            "max_change_mm": band.get("band_max_change_mm"),
+            "max_change_mm": band.get("band_max_change_mm"), "tooth": bool(band.get("band_touches_tooth")),
         }
         return rebuilt
 
