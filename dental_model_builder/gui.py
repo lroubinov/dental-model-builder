@@ -82,7 +82,7 @@ from .batch import (
 )
 from .brush import brush_patch, lasso_surface_locator, triangle_neighbors, visible_face_ids
 from . import failure_cases, mesh_formats
-from .catalog import Catalog, copy_legacy_catalog, data_root, filter_models, legacy_data_root, repair_isolated_stl_edge, scan_details, validate_final_stl
+from .catalog import OPEN_DRAFT, SCAN, UNFINISHED, Catalog, copy_legacy_catalog, data_root, filter_models, legacy_data_root, repair_isolated_stl_edge, scan_details, validate_final_stl
 from .diagnostics import format_recognition_triangles, recognition_triangle_count, recognition_triangle_counts
 from .engraving import (engrave_name, engraving_geometry, freehand_preview, hits_tooth_columns,
                         infer_engraving_geometry, automatic_engraving_plan, engraving_contact_patch)
@@ -110,6 +110,8 @@ QPushButton:hover { background: #d7e8ee; }
 QPushButton:checked { background: #147f8a; color: white; border-color: #0f6c75; }
 QPushButton#primary { background: #147f8a; color: white; font-weight: 700; border: none; }
 QPushButton#primary:hover { background: #0f6c75; }
+QPushButton#failure_reason { background: #a42626; color: white; font-weight: 700; border: none; }
+QPushButton#failure_reason:hover { background: #862020; }
 QPushButton#secondary { background: #eaf1f5; color: #24445f; border: 1px solid #cbd9e3; }
 QPushButton:disabled { background: #e2e7eb; color: #98a6b2; }
 QComboBox, QDoubleSpinBox, QSpinBox, QLineEdit { min-height: 28px; border: 1px solid #9fb2c1; border-radius: 5px; padding: 0 7px; background: white; color: #17324d; selection-background-color: #147f8a; selection-color: white; }
@@ -145,6 +147,7 @@ QLabel#subtitle { color: #c4cdd1; }
 QPushButton, QPushButton#secondary, QMessageBox QPushButton { background: #424a50; color: #edf0f1; border-color: #626b72; }
 QPushButton:hover, QMessageBox QPushButton:hover { background: #515d64; }
 QPushButton:checked, QPushButton#primary { background: #176c75; color: #fff; }
+QPushButton#failure_reason { background: #a42626; color: #fff; }
 QPushButton:disabled, QComboBox:disabled, QDoubleSpinBox:disabled, QSpinBox:disabled { background: #3a4146; color: #a9b1b5; }
 QComboBox, QDoubleSpinBox, QSpinBox, QLineEdit, QComboBox QAbstractItemView, QTableWidget, QTextEdit, QPlainTextEdit {
     background: #282d30; color: #e4e8e9; border-color: #626b72; selection-background-color: #3b6870; selection-color: white;
@@ -414,7 +417,7 @@ class LoadWorker(QObject):
                     catalog, entry = self.catalog_entry
                     self.progress.emit("Reading catalog backup", 20)
                     mesh = trimesh.load_mesh(BytesIO(catalog.read_stl(entry)), file_type="stl")
-                    model_type = entry["model_type"]
+                    model_type = None if entry["model_type"] == OPEN_DRAFT else entry["model_type"]
                     if entry.get("engraving_geometry"):
                         mesh.metadata.update(json.loads(entry["engraving_geometry"]))
                     mesh.metadata["catalog_filename"] = entry["filename"]
@@ -452,7 +455,14 @@ class LoadWorker(QObject):
                 self.progress.emit("Preparing preview", 82)
                 self.complete.emit(mesh, _model_preview(mesh), report)
                 return
-            loaded = pipeline.load(self.path)
+            if self.catalog_entry is None:
+                loaded = pipeline.load(self.path)
+            else:
+                catalog, entry = self.catalog_entry
+                with TemporaryDirectory() as folder:
+                    stored = Path(folder) / "scan.stl"
+                    stored.write_bytes(catalog.read_stl(entry))
+                    loaded = pipeline.load(stored)
             if self.raw_scan:
                 self.complete.emit(loaded, _model_preview(loaded), None)
                 return
@@ -548,6 +558,10 @@ class BuildWorker(QObject):
                 result.report = MeshReport.from_mesh(final)
             result.build_settings = self.settings
             if self.rebuild_folder is not None:
+                if self.settings.batch_review_exceptions_only and result.auto_approved:
+                    # A model that failed before is always checked by a person.
+                    result.review_required, result.auto_approved = True, False
+                    result.warnings = [note for note in result.warnings if not note.startswith("Batch automatically approved")]
                 if self.settings.standing_print:
                     from .print_support import apply_standing_to_result
 
@@ -798,6 +812,8 @@ class MainWindow(QMainWindow):
         self.batch_size = 0
         self.catalog = Catalog()
         self.archive_executor = ThreadPoolExecutor(max_workers=1)
+        self.scan_backup_executor = ThreadPoolExecutor(max_workers=1)
+        self._closing = False
         self.pending_batch_archives = {}
         self.archive_finished.connect(self._archive_completed)
         self.watch_queue = WatchQueue(self.catalog.root)
@@ -820,6 +836,7 @@ class MainWindow(QMainWindow):
         self.retry_steps = []
         self.retry_drafts = {}
         self.latest_failure_geometry = None
+        self.last_build_failure = None  # (source, report) of the last failed build outside Batch
         self.staged_review_mesh = None
         self.printable_baseline = None
         self.printable_undo = []
@@ -1116,6 +1133,7 @@ class MainWindow(QMainWindow):
         watch_menu.addAction("Resume paused files", self._resume_watch)
         watch_menu.addAction("Stop folder watch", self._disable_watch)
         self.menuBar().addAction("Catalog…", self._show_catalog)
+        self.failure_report_action = self.menuBar().addAction("Failure report…", lambda: self._show_failure_report())
         file_menu.addAction("שמור מודל כמקרה בדיקה מקומי…", self._save_regression_case)
         view_menu = self.menuBar().addMenu("View")
         settings_menu = self.menuBar().addMenu("Settings")
@@ -1713,6 +1731,11 @@ class MainWindow(QMainWindow):
         self.progress_text.setObjectName("subtitle")
         layout.addWidget(self.progress)
         layout.addWidget(self.progress_text)
+        self.failure_reason_button = QPushButton("Why did the build fail?")
+        self.failure_reason_button.setObjectName("failure_reason")
+        self.failure_reason_button.clicked.connect(self._show_model_failure)
+        self.failure_reason_button.hide()
+        layout.addWidget(self.failure_reason_button)
 
         self.report_label = QLabel("Create a model to run printability checks.")
         self.report_label.setWordWrap(True)
@@ -1827,7 +1850,8 @@ class MainWindow(QMainWindow):
         placement_layout.addWidget(self.tooth_placement_cancel)
         self.tooth_placement_strip.hide()
         preview_layout.addWidget(self.tooth_placement_strip)
-        tools(self.brush_button, self.lasso_button, self.trace_button, self.cancel_selection_button)
+        # Fill is always here and comes first, so a short window or a saved icon order cannot push it out of view.
+        tools(self.fill_hole_button, self.brush_button, self.lasso_button, self.trace_button, self.cancel_selection_button)
         self.lasso_depth_mode = QComboBox()
         self.lasso_depth_mode.addItem("Local depth", "local")
         self.lasso_depth_mode.addItem("Visible only", "visible")
@@ -1898,7 +1922,7 @@ class MainWindow(QMainWindow):
         self.trace_done_button.hide()
         option_row.addWidget(self.trace_done_button)
         option_row.addStretch()
-        # Delete, Delete & fill and Fill appear in their own panel only while an area is marked.
+        # Delete, Delete & fill and Fill have their own panel while an area is marked.
         tools(self.remove_islands_button)
         self.add_tooth_button = mesh_tool_button("Add tooth", "tooth_add")
         self.add_tooth_button.clicked.connect(self._start_tooth_insert)
@@ -2325,6 +2349,112 @@ class MainWindow(QMainWindow):
         if folder is not None:
             self.statusBar().showMessage(self._t("The failure was saved for diagnosis.") + f" {folder.name}", 8000)
 
+    def _model_failure(self):
+        """The open failure of the model on screen as (run, item, report), or None."""
+        if self.active_batch_review is not None:
+            run, item = self.active_batch_review
+            return (run, item, None) if item.error and not self._rebuilding_current() else None
+        if self.last_build_failure is not None and not self.busy:
+            source, report = self.last_build_failure
+            if source == self.source_path:
+                return None, None, report
+        return None
+
+    def _show_model_failure(self):
+        failure = self._model_failure()
+        if failure is not None:
+            run, item, report = failure
+            self._show_failure_report(run, only=item, report=report)
+
+    def _show_failure_report(self, run=None, selected=None, *, only=None, report=None):
+        """Explain the failures that are still open in the current Batch, or only the model on screen.
+
+        Repaired models are not listed. A report is given for a single build outside Batch.
+        """
+        from . import failure_report
+
+        if run is None:
+            run = self.batch_result or (self.active_batch_review[0] if self.active_batch_review else None)
+        rebuilding = self.retry_batch_entry[1] if self.retry_batch_entry is not None else None
+        items = [only] if only is not None else failure_report.open_failures(run, rebuilding) if run is not None else []
+        if report is None and not items and self.active_batch_review is None and self._model_failure() is not None:
+            report = self._model_failure()[2]
+        if report is not None:
+            items = []
+        elif not items:
+            QMessageBox.information(self, self._t("Failure report"), self._t("There are no open failures in the current Batch."))
+            return
+        cases = [(failure_report.case_folder(run, item), failure_report.item_report(run, item)) for item in items] or [
+            (failure_cases.failure_cases_folder(), report)]
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self._t("Failure report"))
+        dialog.resize(980, 760)
+        if self.ui_language == "he":
+            dialog.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        layout = QVBoxLayout(dialog)
+        splitter = QSplitter()
+        choices = QListWidget()
+        for _, report in cases:
+            choices.addItem(failure_report.case_title(report))
+        view = QTextBrowser()
+        view.setOpenLinks(False)
+        splitter.addWidget(choices)
+        splitter.addWidget(view)
+        splitter.setSizes([300, 680])
+        choices.setVisible(len(cases) > 1)
+        layout.addWidget(splitter, 1)
+        documents = {}
+
+        def show(row):
+            if row < 0:
+                return
+            if row not in documents:
+                case = cases[row][1]
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                try:
+                    picture = failure_report.failure_picture(run.folder if run is not None else None, case)
+                except Exception:  # the explanation is useful even when the saved mesh cannot be drawn
+                    logging.getLogger(__name__).exception("Could not draw the failure location")
+                    picture = None
+                finally:
+                    QApplication.restoreOverrideCursor()
+                image = None if picture is None else failure_report.picture_to_image(picture)
+                documents[row] = failure_report.report_document(case, self.ui_language, image)
+            view.setDocument(documents[row])
+
+        def save():
+            row = choices.currentRow()
+            if row not in documents:
+                return
+            name = f"{failure_report.case_title(cases[row][1])} - {self._t('Failure report')}.pdf"
+            path, _ = QFileDialog.getSaveFileName(dialog, self._t("Save report as PDF"), str(Path.home() / "Documents" / name),
+                                                  "PDF (*.pdf)")
+            if not path:
+                return
+            try:
+                saved = failure_report.save_report_pdf(documents[row], Path(path).with_suffix(".pdf"))
+            except OSError as error:
+                QMessageBox.warning(dialog, self._t("Failure report"), str(error))
+                return
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(saved)))
+
+        buttons = QHBoxLayout()
+        save_button = QPushButton(self._t("Save report as PDF"))
+        save_button.clicked.connect(save)
+        folder_button = QPushButton(self._t("Open case folder"))
+        folder_button.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(cases[max(choices.currentRow(), 0)][0]))))
+        close = QPushButton(self._t("Close"))
+        close.clicked.connect(dialog.accept)
+        for button in (save_button, folder_button):
+            buttons.addWidget(button)
+        buttons.addStretch(1)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+        choices.currentRowChanged.connect(show)
+        choices.setCurrentRow(next((row for row, item in enumerate(items) if item is selected), 0))
+        dialog.exec()
+
     @Slot()
     def _open_failure_cases_folder(self):
         from .failure_cases import failure_cases_folder
@@ -2746,6 +2876,7 @@ class MainWindow(QMainWindow):
             dock.setFloating(False)
             self.addDockWidget(area, dock)
             dock.show()
+        self._update_selection_dock()
         self.resizeDocks([self._settings_dock], [330], Qt.Orientation.Horizontal)
 
     def _tools_dock_area_changed(self, area):
@@ -3299,6 +3430,8 @@ class MainWindow(QMainWindow):
             mesh.metadata.update(catalog_model_id=model["id"], model_type=model["model_type"])
         elif source == choices[0] and added_item.catalog_id:
             mesh.metadata.update(catalog_model_id=added_item.catalog_id, model_type=added_item.model_type)
+        if source == choices[2]:
+            self._register_loaded_files([path], None if mesh.is_volume and mesh.body_count == 1 else SCAN)
         self._store_reference_surface(filename, surface, matrix, mesh=mesh)
         self._mark_catalog_pair_changed()
         self._refresh_pair_view(added=True)
@@ -3459,7 +3592,7 @@ class MainWindow(QMainWindow):
         def open_document():
             self._opening_catalog_document = True
             self._pending_workspace_pair = pair
-            self.load_scan(model["source"], prepared=True, catalog_entry=(self.catalog, model))
+            self.load_scan(model["source"], prepared=model["model_type"] != SCAN, catalog_entry=(self.catalog, model))
 
         self._confirm_document_change(open_document, self._t("Open document from catalog"))
 
@@ -4737,6 +4870,8 @@ class MainWindow(QMainWindow):
         self._bracket_job = None
         self._bracket_pool.shutdown(wait=False, cancel_futures=True)
         self.dynamic_pool.shutdown(wait=True, cancel_futures=True)
+        self._closing = True
+        self.scan_backup_executor.shutdown(wait=False, cancel_futures=True)
         self.archive_executor.shutdown(wait=False)
         self.view_cube.detach()
         self.document_overlay.detach()
@@ -6750,8 +6885,15 @@ class MainWindow(QMainWindow):
         if render:
             self.plotter.render()
 
-    def _update_selection_dock(self, has_selection: bool) -> None:
-        """Show Delete, Delete & Fill and Fill as icons in a movable panel while an area is marked."""
+    def _update_selection_dock(self, has_selection: bool | None = None) -> None:
+        """Show the marked-area actions in a movable panel while an area is marked.
+
+        Without an argument the marked-area state is kept.
+        """
+        newly_marked = bool(has_selection) and not getattr(self, "_selection_marked", False)
+        if has_selection is None:
+            has_selection = getattr(self, "_selection_marked", False)
+        self._selection_marked = has_selection
         dock = getattr(self, "_selection_dock", None)
         if dock is None:
             if not has_selection:
@@ -6804,6 +6946,11 @@ class MainWindow(QMainWindow):
             self._selection_buttons["fill"].setEnabled(self.fill_hole_button.isEnabled())
             self._selection_buttons["spacer"].setEnabled(self.delete_only_button.isEnabled())
         dock.setVisible(has_selection)
+        if newly_marked:
+            # The panel may sit behind another panel's tab, or float on a screen that is gone.
+            if dock.isFloating() and QApplication.screenAt(dock.frameGeometry().center()) is None:
+                dock.setFloating(False)
+            dock.raise_()
 
     def _clear_pending_selection(self) -> None:
         if self.pending_face_mask is None:
@@ -7812,6 +7959,12 @@ class MainWindow(QMainWindow):
                 status += " שפת החיתוך נבנתה מחדש בתוך מרווח של עד 0.45 מ״מ."
             if mesh.metadata.get("junction_corner_repair"):
                 status += " בוצע גם חיתוך מקומי זעיר בפינות המשותפות של השפה."
+            if band := mesh.metadata.get("band_rebuild"):
+                status += (f" השפה הייתה מקופלת, ולכן נבנתה מחדש רצועה של {band['width_mm']:g} מ״מ סביב החיתוך"
+                           f" (שינוי מרבי {band['max_change_mm']:.1f} מ״מ)."
+                           f" נוספו {band['new_crossings']} משולשים חותכים, ולכן כדאי לבדוק את המודל ב־slicer לפני הדפסה.")
+            if band and band.get("tooth"):
+                status += " פני השן שונו עד 1.5 מ״מ סביב הפתח."
             if scraps := mesh.metadata.get("hole_fill_scrap_faces", 0):
                 status += f" הוסרו {scraps} משולשים מנותקים משפת החיתוך."
             self.cleanup_status.setText(status)
@@ -7916,7 +8069,10 @@ class MainWindow(QMainWindow):
                                                 faces=np.asarray(worker.mesh.faces), selection=np.concatenate(rings),
                                                 lengths=np.asarray([len(ring) for ring in rings]),
                                                 operation=worker.operation or "delete_fill",
-                                                model_type=worker.mesh.metadata.get("model_type") or "")
+                                                model_type=worker.mesh.metadata.get("model_type") or "",
+                                                color_crown_cells=worker.mesh.metadata.get("color_crown_cells") or "",
+                                                engraving_tooth_columns=np.asarray(
+                                                    worker.mesh.metadata.get("engraving_tooth_columns", []), dtype=float))
                     except OSError as exc:
                         QMessageBox.warning(self, self._t('Repair case'), str(exc))
         elif self.edit_tool != "smooth":
@@ -8285,6 +8441,7 @@ class MainWindow(QMainWindow):
         self.batch_thread.finished.connect(self.batch_thread.deleteLater)
         self._set_busy(self.busy)
         self.batch_thread.start()
+        self._register_loaded_files(paths, watch_root=watch_root)
 
     @Slot()
     def stop_batch(self) -> None:
@@ -8950,6 +9107,37 @@ class MainWindow(QMainWindow):
                 self.watch_queue.complete(job, "pending")
             self.statusBar().showMessage(f"Folder watch: {error}")
 
+    def _register_loaded_files(self, paths, model_type=SCAN, watch_root=None):
+        """List loaded files in the catalog at once, then back them up without delaying finished models."""
+        paths = list(paths)
+
+        def failed(error):
+            try:
+                self.archive_finished.emit(None, None, (None, error))
+            except RuntimeError:
+                pass  # The window closed.
+
+        def pack():
+            try:
+                errors = self.catalog.pack_pending(lambda: self._closing)
+            except Exception as error:
+                errors = [str(error)]
+            if errors:
+                logging.getLogger(__name__).warning("Catalog backup failed: %s", "; ".join(errors))
+
+        def register():
+            for path in paths:
+                try:
+                    self.catalog.register_file(path, model_type, watch_root)
+                except Exception as error:
+                    failed(f"{Path(path).name}: {error}")
+            try:
+                self.scan_backup_executor.submit(pack)
+            except RuntimeError:
+                pass  # Closing. The backup is completed after the next file is loaded.
+
+        self.archive_executor.submit(register)
+
     def _queue_archive(self, item, *, path=None, mesh=None, run=None):
         staged_artifact = item.artifact
         if run is not None:
@@ -9172,7 +9360,9 @@ class MainWindow(QMainWindow):
                 pair = grouped_rows.get(index)
                 values = [model[key] or "" for key in ("patient", "scan_date", "jaw", "clinic", "processed_at", "model_type")]
                 size = sum(jaw["packed_size"] for jaw in pair) if pair else model["packed_size"]
-                values.append(f"{size / 1e6:.2f} MB")
+                values.append(f"{size / 1e6:.2f} MB" if size else "…")
+                if model["model_type"] in UNFINISHED:
+                    values[5] = self._t("Scan, not built yet" if model["model_type"] == SCAN else "Open model, needs repair")
                 for column, value in enumerate(values):
                     table.setItem(index, column, QTableWidgetItem(value))
                 if pair:
@@ -9193,13 +9383,14 @@ class MainWindow(QMainWindow):
         def update_catalog_actions():
             selected = table.selectionModel().selectedRows()
             count = len(selected)
+            unfinished = any(rows[index.row()]["model_type"] in UNFINISHED for index in selected)
             grouped = any(index.row() in grouped_rows for index in selected)
             for button in (edit, restore):
                 button.setEnabled(count == 1)
             delete.setEnabled(count == 1)
             open_model.setEnabled(count == 1 and not self.busy)
-            open_pair.setEnabled(count == 1 or (count == 2 and not grouped))
-            save_pair.setEnabled(count == 2 and not grouped)
+            open_pair.setEnabled(not unfinished and (count == 1 or (count == 2 and not grouped)))
+            save_pair.setEnabled(count == 2 and not grouped and not unfinished)
 
         def limit_catalog_selection(selected, _deselected):
             selection = table.selectionModel()
@@ -9213,7 +9404,8 @@ class MainWindow(QMainWindow):
 
         def refresh():
             self.catalog.pair_unlinked_models()
-            catalog_rows[:] = self.catalog.models()
+            catalog_rows[:] = [model for model in self.catalog.models()
+                               if not reference or model["model_type"] not in UNFINISHED]
             catalog_pairs[:] = self.catalog.jaw_pairs()
             previous = clinic_filter.currentData()
             clinic_filter.blockSignals(True)
@@ -9367,7 +9559,8 @@ class MainWindow(QMainWindow):
                 return
             matches = {}
             for candidate in catalog_rows:
-                if (candidate["jaw"] == opposite and candidate["scan_date"] == model["scan_date"]
+                if (candidate["model_type"] not in UNFINISHED
+                        and candidate["jaw"] == opposite and candidate["scan_date"] == model["scan_date"]
                         and all((candidate[key] or "").strip().casefold() == (model[key] or "").strip().casefold()
                                 for key in ("patient", "clinic"))):
                     matches[f"{candidate['filename']} · {candidate['id']}"] = candidate
@@ -9423,59 +9616,30 @@ class MainWindow(QMainWindow):
         run = self.batch_result
         if run is None or self.busy:
             return
-        with run.lock:
-            items = list(run.items)
-            prepared = run.prepared_items
-            browsable = run.browsable_items
-        ready = [item for item in prepared if not item.review and not item.exported]
-        review = [item for item in prepared if item.review]
+        from .batch_results import BatchResultsDialog
+
         rebuilding = self.retry_batch_entry[1] if self.retry_batch_entry is not None else None
-        failed = [item for item in items if item.error and item is not rebuilding]
-        rebuilding_count = sum(item is rebuilding for item in items)
-        box = QMessageBox(self)
-        box.setWindowTitle(self._t('Batch results'))
-        box.setText(f"{len(ready)} ready · {len(review)} review · {len(failed)} failed · "
-                    f"{sum(bool(item.exported) for item in items)} exported"
-                    + (f" · {rebuilding_count} rebuilding" if rebuilding_count else ""))
-        duration = f"\nBatch time: {run.elapsed_seconds:g} s" if run.elapsed_seconds is not None else ""
-        box.setInformativeText(f"{run.overview_text()}\n\nReport folder\n{run.folder}\n\nExport folder\n{run.export_directory or run.folder.parent}{duration}")
-        box.setDetailedText("\n".join(
-            Path(item.source).name + "\n" + (item.error or "\n".join(item.notes) or "Ready")
-            + (f"\nTooth recognition triangles: {format_recognition_triangles(item.completed_recognition_triangles)}"
-               if item.completed_recognition_triangles else "")
-            + (f"\nArchive: {item.catalog_error}" if item.catalog_error else "")
-            + (f"\nTotal: {item.elapsed_seconds:g} s" if item.elapsed_seconds is not None else "")
-            + "".join(f"\n  Retry: {outcome}" for outcome in item.diagnostics)
-            + "".join(f"\n  {step['stage']}: {step['seconds']:g} s" for step in item.steps)
-            for item in items
-        ))
-        export = box.addButton(f"Export {len(ready)} ready", QMessageBox.ButtonRole.AcceptRole) if ready else None
-        inspect = box.addButton("Browse models and failures…", QMessageBox.ButtonRole.ActionRole) if browsable else None
-        failures = [item for item in browsable if item.error]
-        locate = box.addButton("Show failure on model…", QMessageBox.ButtonRole.ActionRole) if failures else None
-        share = box.addButton("Save anonymous report…", QMessageBox.ButtonRole.ActionRole) if items else None
-        open_folder = box.addButton("Open report folder", QMessageBox.ButtonRole.ActionRole)
-        change_export = box.addButton("Change export folder…", QMessageBox.ButtonRole.ActionRole)
-        resume = (box.addButton(f"Resume {len(run.pending_sources)} pending", QMessageBox.ButtonRole.ActionRole)
-                  if run.pending_sources and run.settings and self.batch_thread is None else None)
-        unarchived = [item for item in prepared if not item.review and item.catalog_id is None]
-        archive = box.addButton("Archive ready models", QMessageBox.ButtonRole.ActionRole) if unarchived else None
-        box.addButton(QMessageBox.StandardButton.Close)
-        box.exec()
-        chosen = box.clickedButton()
-        if locate is not None and chosen is locate:
-            choices = {f"{index + 1} · {Path(item.source).name}": item for index, item in enumerate(failures)}
-            label, accepted = next(iter(choices)), True
-            if len(choices) > 1:
-                label, accepted = QInputDialog.getItem(self, "Batch failure", "Choose model", list(choices), editable=False)
-            if accepted:
-                self._open_batch_model(run, choices[label])
+        dialog = BatchResultsDialog(
+            self, run, status=self._batch_item_status, rebuilding=rebuilding,
+            only_exceptions=self.batch_exceptions.isChecked(), language=self.ui_language,
+            can_resume=bool(run.pending_sources and run.settings and self.batch_thread is None),
+        )
+        accepted = dialog.exec()
+        if self.batch_exceptions.isChecked() != dialog.only_exceptions.isChecked():
+            self.batch_exceptions.setChecked(dialog.only_exceptions.isChecked())
+            self._update_batch_navigation()
+        if not accepted:
             return
-        if resume is not None and chosen is resume:
+        chosen, item = dialog.action, dialog.item
+        if chosen == "open" and item is not None:
+            self._open_batch_model(run, item)
+        elif chosen == "failure_report":
+            self._show_failure_report(run, item)
+            QTimer.singleShot(0, self.show_batch_results)
+        elif chosen == "resume":
             self.start_batch(run.pending_sources, destination=run.export_directory or run.folder.parent,
                              settings=ModelSettings(**run.settings), resume=run)
-            return
-        if chosen is change_export:
+        elif chosen == "change_export":
             folder = QFileDialog.getExistingDirectory(self, "Export folder for this Batch",
                                                       str(run.export_directory or run.folder.parent))
             if folder:
@@ -9487,11 +9651,9 @@ class MainWindow(QMainWindow):
                     self.statusBar().showMessage(f"Batch export folder: {folder}")
             if self.batch_result is run:
                 QTimer.singleShot(0, self.show_batch_results)
-            return
-        if chosen is open_folder:
+        elif chosen == "open_folder":
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(run.folder)))
-            return
-        if chosen is not None and chosen is share:
+        elif chosen == "share":
             try:
                 (run.folder / "batch_diagnostics.json").write_text(
                     json.dumps(run.share_report(), ensure_ascii=False, indent=2), encoding="utf-8",
@@ -9499,13 +9661,12 @@ class MainWindow(QMainWindow):
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(run.folder)))
             except OSError as error:
                 QMessageBox.warning(self, self._t('Batch report'), str(error))
-            return
-        if chosen is not None and chosen is archive:
+        elif chosen == "archive":
+            unarchived = [item for item in run.prepared_items if not item.review and item.catalog_id is None]
             for item in unarchived:
                 self._queue_archive(item, path=run.folder / item.artifact, run=run)
             self.statusBar().showMessage(f"Archiving {len(unarchived)} validated models.")
-            return
-        if chosen is not None and chosen is export:
+        elif chosen == "export":
             try:
                 count, errors = run.export_ready(self._batch_export_stem)
             except OSError as exc:
@@ -9516,54 +9677,6 @@ class MainWindow(QMainWindow):
                 else:
                     self.statusBar().showMessage(f"Exported {count} STL files to {run.export_directory or run.folder.parent}")
                 self._update_batch_navigation()
-        elif chosen is not None and chosen is inspect:
-            dialog = QDialog(self)
-            dialog.setWindowTitle(self._t('Batch models'))
-            layout = QVBoxLayout(dialog)
-            layout.addWidget(QLabel("Double-click a model to open it. Stage times are in seconds."))
-            only_exceptions = QCheckBox(self._t('Exceptions'), dialog)
-            only_exceptions.setChecked(self.batch_exceptions.isChecked())
-            layout.addWidget(only_exceptions)
-            table = QTableWidget(len(browsable), 10)
-            table.setHorizontalHeaderLabels(["File", "Status", "Recognition", "Cut", "Base", "Hollow",
-                                             "Engraving", "Other", "Total", "Failure / review notes"])
-            table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-            table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-            for row, item in enumerate(browsable):
-                totals = item.stage_totals
-                cells = [Path(item.source).name, self._batch_item_status(item),
-                         *(f"{totals[group]:.1f}" if group in totals else "—"
-                           for group in ("Recognition", "Cut", "Base", "Hollow", "Engraving", "Other")),
-                         f"{item.elapsed_seconds:.1f}" if item.elapsed_seconds is not None else "—",
-                         item.error or "\n".join(item.notes)]
-                for col, value in enumerate(cells):
-                    cell = QTableWidgetItem(value.splitlines()[0] if value else "")
-                    cell.setToolTip(value)
-                    table.setItem(row, col, cell)
-            table.resizeColumnsToContents()
-            table.setColumnWidth(9, 340)
-            table.selectRow(next((i for i, item in enumerate(browsable) if item.review or item.error), 0))
-            table.cellDoubleClicked.connect(lambda *_: dialog.accept())
-            layout.addWidget(table)
-            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Open | QDialogButtonBox.StandardButton.Cancel)
-            buttons.accepted.connect(dialog.accept)
-            buttons.rejected.connect(dialog.reject)
-            layout.addWidget(buttons)
-            def filter_rows(checked):
-                for row, item in enumerate(browsable):
-                    table.setRowHidden(row, bool(checked and not (item.review or item.error)))
-                visible = [row for row in range(table.rowCount()) if not table.isRowHidden(row)]
-                if visible and table.currentRow() not in visible:
-                    table.selectRow(visible[0])
-                buttons.button(QDialogButtonBox.StandardButton.Open).setEnabled(bool(visible))
-
-            only_exceptions.toggled.connect(filter_rows)
-            filter_rows(only_exceptions.isChecked())
-            dialog.resize(1050, 460)
-            if dialog.exec() and table.currentRow() >= 0:
-                self.batch_exceptions.setChecked(only_exceptions.isChecked())
-                self._update_batch_navigation()
-                self._open_batch_model(run, browsable[table.currentRow()])
 
     def _batch_item_status(self, item: BatchItem) -> str:
         if self.retry_batch_entry is not None and self.retry_batch_entry[1] is item:
@@ -9677,6 +9790,7 @@ class MainWindow(QMainWindow):
         self._update_batch_navigation()
 
     def _update_batch_navigation(self) -> None:
+        self.failure_reason_button.setVisible(self._model_failure() is not None)
         items, position = self._batch_model_position()
         self.batch_navigation.setVisible(bool(items))
         self.export_ready_button.setVisible(bool(items))
@@ -9777,6 +9891,10 @@ class MainWindow(QMainWindow):
         path = self.pending_source_path
         self.pending_source_path = None
         batch_review, self.pending_batch_review = self.pending_batch_review, None
+        from_catalog = self._opening_catalog_document
+        if not self.loading_review_source and batch_review is None and not from_catalog and path is not None:
+            self._register_loaded_files([path], SCAN if report is None else OPEN_DRAFT
+                                        if mesh.metadata.get("printable_open_draft") else mesh.metadata.get("model_type"))
         if self.loading_review_source:
             self.loading_review_source = False
             rebuild, self.build_after_source_load = self.build_after_source_load, False
@@ -9860,6 +9978,11 @@ class MainWindow(QMainWindow):
             if after_load is not None and after_load[0] == path and self._printable_target() is not None:
                 QTimer.singleShot(0, self, after_load[1])
             return
+        if from_catalog:
+            self._opening_catalog_document = False
+            self._pending_workspace_pair = None
+            self.batch_result = None
+            self.batch_results_action.setEnabled(False)
         self.source_path = path
         self._load_engraving_name()
         self.source_mesh = mesh
@@ -10054,6 +10177,7 @@ class MainWindow(QMainWindow):
         self._set_edit_tool(None)
         self.retry_batch_entry = self.active_batch_review if self.active_batch_review and self.active_batch_review[1].error else None
         self.latest_failure_geometry = None
+        self.last_build_failure = None
         self.retry_steps = []
         cut_edit = bool(margin_edits or tooth_edits or cut_strokes or batch_cut)
         if self.retry_batch_entry is None and not cut_edit:
@@ -10080,6 +10204,10 @@ class MainWindow(QMainWindow):
             if stored:
                 settings = ModelSettings(**stored)
             settings = replace(settings, source_is_oriented=False)
+        if self.retry_batch_entry is not None:
+            # The same recognition rule as the Batch, otherwise the rebuild can fail where the Batch would succeed.
+            settings = replace(settings, batch_review_exceptions_only=bool((self.retry_batch_entry[0].settings or {}).get(
+                "batch_review_exceptions_only", self.batch_review_exceptions_only.isChecked())))
         saved_recognition = None
         if margin_edits or tooth_edits or cut_strokes:
             previous = self.result.margin_edit_settings
@@ -10141,6 +10269,7 @@ class MainWindow(QMainWindow):
             self.worker.diagnostics.connect(self._build_diagnostics)
             self.worker.process_preview.connect(self._on_process_preview)
             self.worker.complete.connect(self._on_complete)
+            self.worker.failure_geometry.connect(self._remember_failure_geometry)
             self.worker.failed.connect(self._on_failed)
         else:
             self.worker.progress.connect(self._on_rebuild_progress)
@@ -10535,6 +10664,11 @@ class MainWindow(QMainWindow):
     @Slot(str)
     def _on_failed(self, error: str) -> None:
         last_step = self.progress_text.text()
+        failure, self.latest_failure_geometry = self.latest_failure_geometry, None
+        if self.source_path is not None:
+            from .failure_report import build_report
+
+            self.last_build_failure = self.source_path, build_report(self.source_path, error, failure)
         self._set_busy(False)
         if getattr(self, "_previous_build_views", None) is not None:
             self.process_preview_views = self._previous_build_views
@@ -11694,6 +11828,16 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, self._t('Export failed'), str(exc))
             return
         self.statusBar().showMessage(f"Exported {destination.name}")
+        if self.active_batch_review is not None and not draft:
+            # A model exported from the menu counts as exported in the Batch results window.
+            run, batch_item = self.active_batch_review
+            with run.lock:
+                batch_item.exported = str(destination)
+            try:
+                run.save_report()
+            except OSError as exc:
+                self.statusBar().showMessage(f"The export was not recorded in the Batch report: {exc}", 8000)
+            self._update_batch_navigation()
         if self.open_slicer.isChecked():
             from .slicer import open_in_slicer
             try:

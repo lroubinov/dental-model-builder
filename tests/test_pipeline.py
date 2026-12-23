@@ -455,6 +455,8 @@ def test_recognition_recovers_from_unreadable_legacy_result(monkeypatch, tmp_pat
     (runtime / "dentalmodelseg-official.pt").touch()
     monkeypatch.setenv("DENTALMODELSEG_HOME", str(tmp_path))
     monkeypatch.setattr(recognition_setup, "ensure_runtime", lambda *_: None)
+    # Do not let the graphics-card probe of this computer change the runtime folder or call the mocked run().
+    monkeypatch.setattr(recognition_setup, "cuda128_required", lambda: False)
     scan = trimesh.creation.box()
     prediction = tooth_based.surface(scan)
     prediction.point_data["DentalModelSegLabel"] = np.array([2, 33] * 4)
@@ -629,3 +631,34 @@ def test_cut_clearance_rejects_rim_near_a_tooth_or_flagged_tissue():
     assert _verified_cut_clearance(surface, center, center)
     assert not _verified_cut_clearance(surface, near_cut, None)
     assert not _verified_cut_clearance(surface, center, near_cut)
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_failed_extra_crown_protection_falls_back_to_the_standard_teeth(monkeypatch, complete):
+    from dental_model_builder import tooth_based
+
+    scan = dental_like_open_scan()
+    seen = []
+
+    def recognize(mesh, settings, progress):
+        seen.append(settings.batch_review_exceptions_only)
+        missing = None if settings.batch_review_exceptions_only and complete else np.array([True])
+        return ("teeth", np.ones(3)), missing, ["extra crown"]
+
+    def trim(mesh, settings, progress, *, missing_crowns, **kwargs):
+        if missing_crowns is not None:
+            raise ValueError("The protected area cannot be cut.")
+        return mesh, mesh.copy(), np.empty((0, 3)), []
+
+    monkeypatch.setattr(tooth_based, "recognize_tooth_scan", recognize)
+    monkeypatch.setattr(tooth_based, "trim_by_teeth", trim)
+    monkeypatch.setattr(tooth_based, "finish_tooth_model", lambda *args, **kwargs: (trimesh.creation.box(), []))
+    settings = ModelSettings(gingival_margin_auto=True)
+    if complete:
+        result = DentalModelPipeline().run(scan, settings)
+        assert result.review_required and not result.auto_approved
+        assert any("cannot be cut" in line for line in result.diagnostics)
+    else:
+        with pytest.raises(ModelBuildError, match="cannot be cut"):
+            DentalModelPipeline().run(scan, settings)
+    assert seen == [False, True]

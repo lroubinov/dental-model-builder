@@ -99,3 +99,70 @@ def test_strong_repair_is_not_used_when_an_existing_attempt_works(monkeypatch, k
     attempts, result = _run_with_fold(monkeypatch, [9., 0., 0.], succeeds_with=kind)
     assert attempts[-1] == kind and "strong" not in attempts
     assert not any("Loose tissue" in warning for warning in result.warnings)
+
+
+@pytest.mark.parametrize("options", [{"batch_review_exceptions_only": True}, {"auto_approve_verified_cut": True}])
+def test_scan_hole_repair_runs_last_and_asks_for_review(monkeypatch, options):
+    from dental_model_builder import tooth_based
+    from dental_model_builder.pipeline import DentalModelPipeline, ModelSettings
+    from experiments.build_trimmed_scan_base import ScanOpeningError
+
+    scan, attempts = _strip(), []
+
+    def trim(source, settings, progress, *, trim_cache, keep_enclosed_areas=False, **kwargs):
+        trim_cache.supported_crowns = 12
+        return scan, scan.copy(), np.array([[0., 0., 0.]]), []
+
+    def build(trimmed, protected, settings, progress, *, close_holes_near_teeth=False):
+        attempts.append(close_holes_near_teeth)
+        if not close_holes_near_teeth:
+            raise ScanOpeningError("Unexpected scan opening", np.array([[1., 0., 0.]]))
+        return trimesh.creation.box(), []
+
+    monkeypatch.setattr(tooth_based, "trim_by_teeth", trim)
+    monkeypatch.setattr(tooth_based, "finish_tooth_model", build)
+    result = DentalModelPipeline().run(
+        scan, ModelSettings(gingival_margin_auto=True, smart_cleanup=False, **options),
+        prepared_scan=(scan, scan), tooth_recognition=(object(), None, []))
+    assert attempts == [False] * 4 + [True]
+    assert result.review_required and not result.auto_approved
+
+
+def test_enclosed_area_is_kept_but_the_outer_edge_is_still_cut():
+    from dental_model_builder.tooth_based import keep_enclosed_areas_in_field
+
+    scan = _strip()
+    x, y = scan.vertices[:, 0], scan.vertices[:, 1]
+    field = np.where((np.hypot(x - 20, y - 5) < 2) | (x > 50), 9., 1.)
+    kept, count = keep_enclosed_areas_in_field(scan, field, 5.)
+    assert count == 1
+    assert (kept[np.hypot(x - 20, y - 5) < 2] < 5).all() and (kept[x > 50] == 9).all()
+    assert keep_enclosed_areas_in_field(scan, field, 5., max_area=1.)[1] == 0
+
+
+def test_only_loose_debris_behind_the_surface_is_removed():
+    from dental_model_builder.pipeline import DentalModelPipeline, ModelSettings
+
+    scan = _strip()
+    for height, removed in ((-2., 1), (2., 0)):
+        debris = trimesh.creation.icosphere(subdivisions=3, radius=0.5)
+        debris.apply_translation((30, 5, height))
+        cleaned = DentalModelPipeline().clean(trimesh.util.concatenate([scan, debris]), ModelSettings())
+        assert cleaned.metadata.get("hidden_fragments_removed", 0) == removed
+        assert cleaned.body_count == 2 - removed
+
+
+def test_small_hole_beside_a_tooth_is_closed_only_when_allowed():
+    from scipy.spatial import cKDTree
+    from experiments.build_trimmed_scan_base import ScanOpeningError, fill_scan_hole
+    from dental_model_builder.pipeline import _boundary_loops
+
+    scan = _strip(step=0.25)
+    center = scan.triangles_center
+    scan.update_faces((np.abs(center[:, 0] - 30.125) > 0.625) | (np.abs(center[:, 1] - 5.125) > 0.625))
+    scan.vertices[:, 2] = 0.35 * np.sin(scan.vertices[:, 0] * 2)
+    ring = min(_boundary_loops(scan), key=len)
+    teeth = cKDTree(scan.vertices)
+    with pytest.raises(ScanOpeningError):
+        fill_scan_hole(scan, ring, protected_index=teeth)
+    assert len(fill_scan_hole(scan, ring, protected_index=teeth, near_teeth=True))

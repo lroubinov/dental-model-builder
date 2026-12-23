@@ -17,7 +17,8 @@ import trimesh
 from dental_model_builder.automatic_gingival_trim import AutomaticTrim, automatic_trim
 from dental_model_builder.crown_coverage import supported_tooth_labels, suspected_crown_mask
 from dental_model_builder.pipeline import (
-    DEFAULT_TOOTH_FACE_LIMIT, MAX_GPU_TOOTH_FACE_LIMIT, ModelBuildError, _boundary_edges,
+    DEFAULT_TOOTH_FACE_LIMIT, MAX_GPU_TOOTH_FACE_LIMIT, ModelBuildError, _boundary_edges, _boundary_loops,
+    _loop_perimeter,
 )
 from dental_model_builder.gpu_detect import gpu_failure, mark_gpu_failed
 from dental_model_builder.tooth_gpu_batch import GpuWorkerUnavailable
@@ -332,6 +333,37 @@ def reuse_recognition_after_face_deletion(original, edited, retained_faces, sett
     return (prediction, retained_score), missing, notices
 
 
+def keep_enclosed_areas_in_field(scan, field, threshold, *, max_area=60.0):
+    """Keep small areas beyond the margin that are surrounded by kept surface.
+
+    Their distance to the gum line is long only along the surface, as in a pocket the scanner created inside a crown.
+    Cutting them would punch a hole in the model. Areas that reach the outer edge of the scan are still removed.
+    Returns the field and the number of kept areas.
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    beyond = field > threshold
+    a, b = scan.edges_unique[beyond[scan.edges_unique].all(axis=1)].T
+    count = len(beyond)
+    _, regions = connected_components(
+        coo_matrix((np.ones(len(a), dtype=np.uint8), (a, b)), shape=(count, count)), directed=False)
+    loops = _boundary_loops(scan)
+    outer = max(loops, key=lambda loop: _loop_perimeter(scan.vertices[loop])) if loops else []
+    reaches_edge = np.zeros(regions.max() + 1, dtype=bool)
+    if len(outer):
+        reaches_edge[regions[outer][beyond[outer]]] = True
+    area = np.zeros(len(reaches_edge))
+    touched = beyond[scan.faces]
+    np.add.at(area, regions[scan.faces[:, 0]][touched.all(axis=1)], scan.area_faces[touched.all(axis=1)])
+    enclosed = beyond & ~reaches_edge[regions] & (area[regions] <= max_area)
+    if not enclosed.any():
+        return field, 0
+    field = field.copy()
+    field[enclosed] = threshold - 0.05
+    return field, len(np.unique(regions[enclosed]))
+
+
 @dataclass
 class ToothTrimCache:
     """Reusable preparation for margin attempts on the same scaled scan."""
@@ -346,14 +378,14 @@ class ToothTrimCache:
     hard_review: bool = False
     flagged_gum_vertices: np.ndarray | None = None
     supported_crowns: int = 0
-    disconnected_fields: dict[tuple, str] = field(default_factory=dict)
+    disconnected_fields: dict[tuple, DisconnectedTrimError] = field(default_factory=dict)
     bridged_gaps: int = 0
 
 
 def trim_by_teeth(
     scan, settings, progress, *, preview=None, recognition=None, missing_crowns=None,
     protect_possible_tooth=True, trim_cache=None, local_seam_center=None,
-    strong_seam_repair=False,
+    strong_seam_repair=False, keep_enclosed_areas=False,
 ):
     if trim_cache is None:
         trim_cache = ToothTrimCache()
@@ -499,19 +531,21 @@ def trim_by_teeth(
         field, bridged, _ = bridge_tooth_islands(oriented, validation_score, field, threshold)
         if bridged:
             trim_cache.bridged_gaps = max(trim_cache.bridged_gaps, bridged)
+        if keep_enclosed_areas:
+            field, _ = keep_enclosed_areas_in_field(oriented, field, threshold)
         distance, margin = field, threshold
         digest = blake2b(np.ascontiguousarray(field), digest_size=16)
         digest.update(np.ascontiguousarray(validation_score >= 0.5))
         key = (threshold, digest.digest())
         if previous_failure := trim_cache.disconnected_fields.get(key):
-            raise DisconnectedTrimError(previous_failure)
+            raise previous_failure
         try:
             result = trim_surface(
                 oriented, prediction, validation_score, field, threshold, preview_outline=callback,
                 crown_projection=trim_cache.crown_projection,
             )
         except DisconnectedTrimError as error:
-            trim_cache.disconnected_fields[key] = str(error)
+            trim_cache.disconnected_fields[key] = error
             raise
         trim_cache.crown_projection = result[2], result[3]
         return result
@@ -617,10 +651,11 @@ def tooth_preview_surface(proxy, marked, *, marked_color, review=None):
     return display
 
 
-def finish_tooth_model(trimmed, protected, settings, progress):
+def finish_tooth_model(trimmed, protected, settings, progress, *, close_holes_near_teeth=False):
     progress("Building flat base from the gingival outline", 70)
     build = prepare_solid_base(trimmed, base_height=settings.base_height_mm,
-                               model_height=settings.model_height_mm, protected_surface=protected)
+                               model_height=settings.model_height_mm, protected_surface=protected,
+                               close_holes_near_teeth=close_holes_near_teeth)
 
     def build_base(padding=0.0):
         solid = build(padding)

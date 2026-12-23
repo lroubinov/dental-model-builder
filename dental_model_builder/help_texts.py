@@ -104,3 +104,58 @@ HELP_HE = """
 """
 
 HELP = {"en": HELP_EN, "he": HELP_HE}
+
+# Failure report: cause -> (what happened, what to do).
+FAILURE_CAUSES = {
+    "en": {
+        "hole": ("There is a hole or a pocket in the scan that is too large or too irregular to close automatically.",
+                 "Rescan the marked place, or open the model and close the hole with Find & fill hole."),
+        "fragment": ("Cutting the gum left a piece that is not connected to the arch. This is usually scanner debris, or a "
+                     "tooth with no scanned gum around it.",
+                     "Delete the loose piece with Remove islands. If it is a real tooth, scan the gum around it again."),
+        "fold": ("The gum edge folds over itself, usually because cheek, tongue or loose gum was scanned beside the teeth.",
+                 "Delete the extra soft tissue near the marked place with Brush or Lasso and build again."),
+        "cavity": ("The hollow inside of the model could not be formed as one open space.",
+                   "Try a thinner wall, a different gingival margin, or Full Base."),
+        "recognition": ("The teeth were not recognized well enough to place the cut.",
+                        "Check that the whole arch was scanned, then build again. Teeth can also be marked by hand."),
+        "engraving": ("The model was built, but the name could not be engraved safely.",
+                      "Choose another place, a smaller text or raised letters."),
+        "closed": ("The finished model was not completely closed, so it is not safe to print.",
+                   "Build again with a different gingival margin, or clean the scan edges first."),
+        "storage": ("The file could not be read or saved.",
+                    "Check that the disk is available and that the file is not open in another program."),
+        "other": ("The build stopped for a reason that has no plain explanation yet.",
+                  "Send this report for a check. The technical details are at the bottom."),
+    },
+    "he": {
+        "hole": ("יש בסריקה חור או כיס גדול מדי או לא סדיר, ואי אפשר לסגור אותו אוטומטית.",
+                 "סרקו שוב את המקום המסומן, או פתחו את המודל וסגרו את החור עם כלי מילוי החורים."),
+        "fragment": ("אחרי חיתוך החניכיים נשאר חלק שאינו מחובר לקשת. בדרך כלל זו שארית של הסורק, או שן שלא נסרקו "
+                     "חניכיים סביבה.",
+                     "מחקו את החלק המנותק עם הכלי להסרת חלקים מנותקים. אם זו שן אמיתית, סרקו שוב את החניכיים סביבה."),
+        "fold": ("קו החניכיים מתקפל על עצמו, בדרך כלל כי נסרקו לחי, לשון או רקמה רפויה ליד השיניים.",
+                 "מחקו את הרקמה המיותרת ליד המקום המסומן עם המברשת או הלאסו, ובנו שוב."),
+        "cavity": ("לא ניתן היה ליצור חלל פנימי אחד ופתוח במודל החלול.",
+                   "נסו דופן דקה יותר, מרווח חניכיים אחר או בסיס מלא."),
+        "recognition": ("השיניים לא זוהו מספיק טוב כדי לקבוע את קו החיתוך.",
+                        "ודאו שכל הקשת נסרקה ובנו שוב. אפשר גם לסמן שיניים ידנית."),
+        "engraving": ("המודל נבנה, אבל לא ניתן היה לחרוט את השם בבטחה.",
+                      "בחרו מקום אחר, כיתוב קטן יותר או אותיות בולטות."),
+        "closed": ("המודל המוגמר לא היה סגור לגמרי, ולכן אינו בטוח להדפסה.",
+                   "בנו שוב עם מרווח חניכיים אחר, או נקו קודם את שולי הסריקה."),
+        "storage": ("לא ניתן היה לקרוא או לשמור את הקובץ.",
+                    "ודאו שהכונן זמין ושהקובץ אינו פתוח בתוכנה אחרת."),
+        "other": ("הבנייה נעצרה מסיבה שעדיין אין לה הסבר פשוט.",
+                  "שלחו את הדוח לבדיקה. הפרטים הטכניים נמצאים בתחתית."),
+    },
+}
+
+FAILURE_REPORT = {
+    "en": {"saved": "Batch date", "what": "What happened", "tooth": "Nearest tooth", "attempts": "Attempts made",
+           "picture": "The red ring marks the place, seen from above.", "no_picture": "No location was saved for this failure.",
+           "todo": "What to do", "details": "Technical details"},
+    "he": {"saved": "תאריך האצווה", "what": "מה קרה", "tooth": "השן הקרובה", "attempts": "מספר ניסיונות",
+           "picture": "העיגול האדום מסמן את המקום, במבט מלמעלה.", "no_picture": "לא נשמר מיקום לכישלון הזה.",
+           "todo": "מה לעשות", "details": "פרטים טכניים"},
+}

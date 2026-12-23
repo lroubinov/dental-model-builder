@@ -12,6 +12,12 @@ import sqlite3
 from tempfile import NamedTemporaryFile
 
 
+# Rows for files that were loaded but are not a finished model yet.
+SCAN = "Scan"
+OPEN_DRAFT = "Draft"
+UNFINISHED = (SCAN, OPEN_DRAFT)
+
+
 def data_root():
     override = os.environ.get("DENTAL_MODEL_DATA")
     if override:
@@ -196,11 +202,98 @@ class Catalog:
             upper_id INTEGER NOT NULL, lower_id INTEGER NOT NULL, settings TEXT NOT NULL,
             connector BLOB, connector_base BLOB, PRIMARY KEY (upper_id, lower_id)
         )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS loaded_files (
+            source TEXT PRIMARY KEY, digest TEXT NOT NULL
+        )""")
         return db
+
+    def _file_details(self, source, watch_root=None, arrival_date=None):
+        if watch_root is None:
+            from .folder_watch import WatchQueue
+
+            config = WatchQueue(self.root).configuration()
+            if config and Path(source).is_relative_to(config[0]):
+                watch_root = config[0]
+        patient, _, jaw, clinic = scan_details(source, watch_root)
+        date = arrival_date
+        if date is None and watch_root is not None:
+            from .folder_watch import WatchQueue
+
+            date = WatchQueue(self.root).arrival_date(watch_root, source)
+        return patient, date or file_arrival_date(source), jaw, clinic
+
+    def register_file(self, path, model_type=SCAN, watch_root=None):
+        """List a file as soon as it is loaded. The backup is packed later by pack_pending."""
+        raw = Path(path).read_bytes()
+        digest = sha256(raw).hexdigest()
+        source = str(Path(path).resolve())
+        patient, date, jaw, clinic = self._file_details(source, watch_root)
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            loaded = db.execute("SELECT digest FROM loaded_files WHERE source=?", (source,)).fetchone()
+            db.execute("INSERT OR REPLACE INTO loaded_files VALUES (?, ?)", (source, digest))
+            rows = db.execute("SELECT id, digest, model_type FROM models WHERE source=?", (source,)).fetchall()
+            row = next((row for row in rows if row["digest"] == digest), None)
+            if row is not None:
+                if row["model_type"] != SCAN or model_type == SCAN:
+                    return row["id"]
+                # The scan turned out to be a closed model and was opened as one.
+                model_id = row["id"]
+                db.execute("UPDATE models SET model_type=? WHERE id=?", (model_type, model_id))
+            elif rows and (loaded is None or loaded["digest"] == digest):
+                return rows[-1]["id"]  # A model of this same file is already listed.
+            elif model_type != SCAN and (copy := db.execute("SELECT id FROM models WHERE digest=?", (digest,)).fetchone()):
+                return copy["id"]  # An exported copy of a model that is already listed.
+            else:
+                model_id = db.execute("""INSERT INTO models
+                    (source, patient, scan_date, jaw, clinic, processed_at, model_type, filename, digest, raw_size, packed_size)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+                    (source, patient, date, jaw, clinic, datetime.now().astimezone().isoformat(timespec="seconds"),
+                     model_type, Path(path).name, digest, len(raw))).lastrowid
+            if model_type not in UNFINISHED and jaw and patient.strip():
+                identity = tuple(" ".join((value or "").casefold().split()) for value in (patient, clinic))
+                self._pair_unlinked_models(db, identity=identity)
+            return model_id
+
+    def pack_pending(self, stopped=lambda: False):
+        """Back up the listed files that have no archive yet. Returns the errors, one per file."""
+        from .stl_archive import pack_stl, unpack_stl
+
+        errors = []
+        folder = self.root / "archives"
+        for model in [model for model in self.models() if not model["packed_size"]]:
+            if stopped():
+                break
+            try:
+                raw = self.read_stl(model)
+                packed = pack_stl(raw)
+                if unpack_stl(packed) != raw:
+                    raise ValueError("The archived STL could not be restored exactly.")
+                folder.mkdir(parents=True, exist_ok=True)
+                with closing(self._connect()) as db, db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if not db.execute("SELECT 1 FROM models WHERE digest=? AND packed_size=0",
+                                      (model["digest"],)).fetchone():
+                        continue  # Deleted, or replaced by the finished model, while it was packed.
+                    with NamedTemporaryFile(dir=folder, delete=False) as temporary:
+                        path = Path(temporary.name)
+                        temporary.write(packed)
+                    try:
+                        path.replace(folder / f"{model['digest']}.dmb")
+                    finally:
+                        path.unlink(missing_ok=True)
+                    db.execute("UPDATE models SET packed_size=? WHERE digest=? AND packed_size=0",
+                               (len(packed), model["digest"]))
+            except (OSError, ValueError) as error:
+                errors.append(f"{model['filename']}: {error}")
+        return errors
 
     def save_jaw_pair(self, upper_id, lower_id, matrix=None, *, workspace=None):
         with closing(self._connect()) as db, db:
             jaws = dict(db.execute("SELECT id, jaw FROM models WHERE id IN (?, ?)", (upper_id, lower_id)))
+            if db.execute("SELECT 1 FROM models WHERE id IN (?, ?) AND model_type IN (?, ?)",
+                          (upper_id, lower_id, *UNFINISHED)).fetchone():
+                raise ValueError("Build both models before linking them.")
             if jaws.get(upper_id) != "upper" or jaws.get(lower_id) != "lower":
                 raise ValueError("Select one upper and one lower model.")
             db.execute("INSERT OR IGNORE INTO jaw_pairs VALUES (?, ?)", (upper_id, lower_id))
@@ -246,7 +339,8 @@ class Catalog:
                     EXISTS(SELECT 1 FROM jaw_pairs p JOIN models u ON u.id=p.upper_id
                            JOIN models l ON l.id=p.lower_id
                            WHERE m.source IN (u.source, l.source)) AS linked
-                FROM models m WHERE m.jaw IN ('upper', 'lower') ORDER BY m.id DESC""")
+                FROM models m WHERE m.jaw IN ('upper', 'lower')
+                    AND COALESCE(m.model_type, '') NOT IN (?, ?) ORDER BY m.id DESC""", UNFINISHED)
         groups = {}
         for row in rows:
             key = tuple(" ".join((row[field] or "").casefold().split()) for field in ("patient", "clinic"))
@@ -292,20 +386,13 @@ class Catalog:
         if packed is not None and unpack_stl(packed) != raw:
             raise ValueError("The archived STL could not be restored exactly.")
         source = str(Path(item.source).resolve())
-        if watch_root is None:
-            from .folder_watch import WatchQueue
-
-            config = WatchQueue(self.root).configuration()
-            if config and Path(source).is_relative_to(config[0]):
-                watch_root = config[0]
-        patient, _, jaw, clinic = scan_details(source, watch_root)
+        patient, date, jaw, clinic = self._file_details(source, watch_root, item.arrival_date)
         jaw = jaw_override or jaw
-        date = item.arrival_date
-        if date is None and watch_root is not None:
-            from .folder_watch import WatchQueue
-
-            date = WatchQueue(self.root).arrival_date(watch_root, source)
-        date = date or file_arrival_date(source)
+        try:
+            loaded_digest = sha256(Path(source).read_bytes()).hexdigest()
+        except OSError:
+            loaded_digest = None  # The listed scan may be the only copy left, so it stays.
+        replaced = None
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             if not intact or not destination.exists():
@@ -321,6 +408,26 @@ class Catalog:
                 finally:
                     temporary_path.unlink(missing_ok=True)
             size = destination.stat().st_size
+            loaded = db.execute("""SELECT * FROM models WHERE source=? AND digest=? AND NOT EXISTS
+                (SELECT 1 FROM jaw_pair_poses WHERE models.id IN (upper_id, lower_id))""",
+                (source, loaded_digest)).fetchone()
+            if loaded is not None:
+                # The finished model takes over the row of the file it was made from, with any edited details.
+                patient, clinic = loaded["patient"], loaded["clinic"]
+                jaw = jaw_override or loaded["jaw"]
+                if digest == loaded_digest:
+                    db.execute("UPDATE models SET model_type=?, packed_size=? WHERE id=?",
+                               (item.model_type or loaded["model_type"], size, loaded["id"]))
+                elif db.execute("SELECT 1 FROM models WHERE source=? AND digest=?", (source, digest)).fetchone():
+                    db.execute("DELETE FROM models WHERE id=?", (loaded["id"],))
+                    db.execute("DELETE FROM jaw_pairs WHERE ? IN (upper_id, lower_id)", (loaded["id"],))
+                    replaced = loaded_digest
+                else:
+                    db.execute("""UPDATE models SET processed_at=?, model_type=?, filename=?, digest=?, raw_size=?,
+                        packed_size=? WHERE id=?""",
+                        (datetime.now().astimezone().isoformat(timespec="seconds"), item.model_type, Path(stl).name,
+                         digest, len(raw), size, loaded["id"]))
+                    replaced = loaded_digest
             db.execute("""INSERT OR IGNORE INTO models
                 (source, patient, scan_date, jaw, clinic, processed_at, model_type, filename, digest, raw_size, packed_size)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -336,7 +443,18 @@ class Catalog:
             if jaw and patient.strip():
                 identity = tuple(" ".join((value or "").casefold().split()) for value in (patient, clinic))
                 self._pair_unlinked_models(db, identity=identity)
-            return model_id
+        if replaced is not None:
+            self._delete_unused_archive(replaced)
+        return model_id
+
+    def _delete_unused_archive(self, digest):
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM models WHERE digest=? LIMIT 1", (digest,)).fetchone():
+                try:
+                    (self.root / "archives" / f"{digest}.dmb").unlink(missing_ok=True)
+                except OSError:
+                    pass  # An unused backup only takes space.
 
     def update_pair_workspace(self, upper_id, lower_id, matrix, workspace, changes):
         """Replace the saved geometry of existing jaws while keeping their catalog IDs."""
@@ -430,7 +548,11 @@ class Catalog:
     def read_stl(self, model):
         from .stl_archive import unpack_stl
 
-        raw = unpack_stl((self.root / "archives" / f"{model['digest']}.dmb").read_bytes())
+        archive = self.root / "archives" / f"{model['digest']}.dmb"
+        if not archive.exists() and not model["packed_size"]:
+            raw = Path(model["source"]).read_bytes()  # Just loaded, the backup is not written yet.
+        else:
+            raw = unpack_stl(archive.read_bytes())
         if sha256(raw).hexdigest() != model["digest"]:
             raise ValueError("The backup failed its integrity check.")
         return raw

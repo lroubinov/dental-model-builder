@@ -74,7 +74,7 @@ def retained_regions(scan, distance, margin):
 
 
 class DisconnectedTrimError(ValueError):
-    pass
+    diagnostic_points = None  # where the largest separated piece is, in scan coordinates
 
 
 def trim_surface(scan, prediction, score, distance, margin, *, preview_outline=None, crown_projection=None):
@@ -89,9 +89,11 @@ def trim_surface(scan, prediction, score, distance, margin, *, preview_outline=N
         parts = sorted(mesh.split(only_watertight=False, repair=False), key=lambda item: item.area, reverse=True)
         detached_area = sum(part.area for part in parts[1:])
         if detached_area > min(35.0, 0.07 * parts[0].area):
-            raise DisconnectedTrimError(
+            error = DisconnectedTrimError(
                 f"The trim left {len(parts)} components with {detached_area:.1f} mm² separated from the main scan."
             )
+            error.diagnostic_points = np.asarray(parts[1].vertices)[:: max(1, len(parts[1].vertices) // 200)].copy()
+            raise error
         mesh, removed_islands = parts[0], len(parts) - 1
     payload = mesh.export(file_type="stl")
     checked = trimesh.load_mesh(BytesIO(payload), file_type="stl")

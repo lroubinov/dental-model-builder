@@ -40,6 +40,7 @@ class BatchItem:
     failure_points: list = field(default_factory=list)
     failure_location_reason: str | None = None
     failure_source_points: list = field(default_factory=list)
+    failure_tooth: int | None = None
     recognition_triangles: list[int] | None = None
     engraving_geometry: dict = field(default_factory=dict)
     arrival_date: str | None = None
@@ -541,6 +542,7 @@ def save_failure_preview(folder, index, item, error, mesh):
     points = getattr(error, "diagnostic_points", None)
     item.failure_points = points.tolist() if points is not None else []
     item.failure_location_reason = getattr(error, "diagnostic_reason", None)
+    item.failure_tooth = getattr(error, "diagnostic_tooth", None)
     item.failure_source_points = []
     alignment = mesh.metadata.get("diagnostic_source_transform")
     if points is not None and alignment is not None:

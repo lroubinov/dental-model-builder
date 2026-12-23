@@ -34,6 +34,10 @@ class CutBoundaryError(GeometryDiagnosticError):
     """The trimmed surface has a junction or an open chain in its rim."""
 
 
+class ScanOpeningError(GeometryDiagnosticError):
+    """A hole inside the retained scan is too large or too irregular to close."""
+
+
 def repair_cut_projection(xy, locked=None):
     before = xy.copy()
     polygon = Polygon(xy)
@@ -119,7 +123,7 @@ def opening_projection_is_clear(scan, center, axes, local_ring, bounds, *, inclu
     return True
 
 
-def fill_scan_hole(scan, ring, *, review_openings=None, protected_index=None):
+def fill_scan_hole(scan, ring, *, review_openings=None, protected_index=None, near_teeth=False):
     points = scan.vertices[ring]
     span = np.linalg.norm(np.ptp(points, axis=0))
     perimeter = np.linalg.norm(points - np.roll(points, 1, axis=0), axis=1).sum()
@@ -149,7 +153,8 @@ def fill_scan_hole(scan, ring, *, review_openings=None, protected_index=None):
     if reasons:
         if (protected_index is not None and 3 <= len(ring) <= 512
                 and span <= 2.8 and perimeter <= 6.5 and bounds.is_valid and bounds.area <= 2.25
-                and np.ptp(local_ring[:, 2]) <= 0.5 and protected_index.query(points)[0].min() >= 1.25):
+                and np.ptp(local_ring[:, 2]) <= 0.5 
+                and (near_teeth or protected_index.query(points)[0].min() >= 1.25)):
             # Reuse the local 3D closure used by the Brush. Keep the scan rim
             # fixed and test the resulting triangles against the retained mesh.
             from dental_model_builder.printable_edit import (
@@ -165,7 +170,7 @@ def fill_scan_hole(scan, ring, *, review_openings=None, protected_index=None):
                     if review_openings is not None:
                         review_openings.append((perimeter, bounds.area))
                     return patch
-        raise GeometryDiagnosticError(
+        raise ScanOpeningError(
             f"Unexpected scan opening ({perimeter:.2f} mm perimeter): " + ", ".join(reasons) + ".", points,
         )
     print(f"Filled scan hole at {points.mean(axis=0).round(2)}; area {bounds.area:.3f} mm2.", flush=True)
@@ -315,6 +320,7 @@ def build_solid(
 
 def prepare_solid_base(
     scan, *, base_height, model_height, shorten_front=True, steeper_front=False, protected_surface=None,
+    close_holes_near_teeth=False,
 ):
     """Prepare the scan and footprint once for both normal and widened bases."""
     scan = scan.copy()
@@ -327,7 +333,8 @@ def prepare_solid_base(
     review_openings = []
     protected_index = cKDTree(protected_surface) if len(loops) > 1 and protected_surface is not None and len(protected_surface) else None
     hole_faces = [
-        fill_scan_hole(scan, hole, review_openings=review_openings, protected_index=protected_index)
+        fill_scan_hole(scan, hole, review_openings=review_openings, protected_index=protected_index,
+                       near_teeth=close_holes_near_teeth)
         for hole in loops[1:]
     ]
     protected_indices = np.ones(len(scan.vertices), dtype=bool)

@@ -47,6 +47,21 @@ class ModelBuildError(RuntimeError):
         self.diagnostic_mesh = diagnostic_mesh
         self.diagnostic_points = diagnostic_points
         self.diagnostic_reason = diagnostic_reason
+        self.diagnostic_tooth = None  # FDI number of the recognized tooth nearest to the failure
+
+
+def _is_hidden_fragment(part, main):
+    """A small loose shell behind the scanned surface, such as scanner debris inside a crown.
+
+    Faces are counted elsewhere, so a tiny but very dense shell can look large. A loose piece in front of the
+    surface may be real anatomy and is never treated as debris here.
+    """
+    if part.area >= 0.02 * main.area:
+        return False
+    points = np.asarray(part.vertices)[:: max(1, len(part.vertices) // 2000)]
+    distance, nearest = cKDTree(main.vertices).query(points)
+    side = np.einsum("ij,ij->i", points - main.vertices[nearest], main.vertex_normals[nearest])
+    return bool(np.mean(side < 0) >= 0.9 and distance.max() <= 8.0)
 
 
 @dataclass(frozen=True)
@@ -209,6 +224,24 @@ def _as_mesh(loaded: trimesh.Trimesh | trimesh.Scene) -> trimesh.Trimesh:
     if not isinstance(loaded, trimesh.Trimesh):
         raise ModelBuildError("Unsupported STL content.")
     return loaded
+
+
+def _nearest_tooth(recognition, mesh, points):
+    """FDI number of the recognized tooth closest to the failure, or None when it cannot be determined."""
+    transform = mesh.metadata.get("diagnostic_source_transform") if mesh is not None else None
+    if points is None or transform is None or not len(points):
+        return None
+    try:
+        prediction = recognition[0]
+        labels = np.asarray(prediction.point_data["DentalModelSegLabel"]).ravel().astype(int)
+        teeth = (labels >= 1) & (labels <= 32)
+        located = trimesh.transform_points(np.atleast_2d(points), np.linalg.inv(transform))
+        distance, nearest = cKDTree(np.asarray(prediction.points)[teeth]).query(located)
+        number = int(labels[teeth][nearest[np.argmin(distance)]])
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return None
+    quadrant, position = (number - 1) // 8, (number - 1) % 8
+    return (quadrant + 1) * 10 + (position + 1 if quadrant % 2 else 8 - position)
 
 
 def _boundary_edges(mesh: trimesh.Trimesh) -> np.ndarray:
@@ -640,7 +673,12 @@ class DentalModelPipeline:
         if parts:
             largest_faces = max(len(part.faces) for part in parts)
             kept = [part for part in parts if len(part.faces) >= largest_faces * settings.keep_component_ratio]
+            main = max(kept, key=lambda part: part.area)
+            hidden = [part for part in kept if part is not main and _is_hidden_fragment(part, main)]
+            kept = [part for part in kept if not any(part is other for other in hidden)]
             mesh = trimesh.util.concatenate(kept)
+            if hidden:
+                mesh.metadata["hidden_fragments_removed"] = len(hidden)
         trimesh.repair.fix_normals(mesh, multibody=True)
         if len(mesh.faces) < 4:
             raise ModelBuildError("No usable scan surface remains after cleanup.")
@@ -2428,6 +2466,30 @@ class DentalModelPipeline:
         result.engraving_source = final
         return engraved
 
+    def _build_from_standard_recognition(self, source, settings, prepared_scan, recognition, missing_crowns, failures):
+        """Last chance after every cut failed: use the first complete recognition, as Batch does.
+
+        A suspected extra crown widens the protected area with extra recognitions. When that area cannot be cut but
+        all 14 standard teeth were recognized without it, build from those teeth. The result always needs review.
+        """
+        from dental_model_builder.tooth_based import recognize_tooth_scan
+
+        self.progress("Trying again from the standard teeth only", 58)
+        standard = recognize_tooth_scan(
+            prepared_scan[1], replace(settings, batch_review_exceptions_only=True), self.progress,
+        )
+        if standard[1] is not None or (missing_crowns is None and np.array_equal(standard[0][1], recognition[1])):
+            return None
+        try:
+            result = self.run(source, settings, prepared_scan=prepared_scan, tooth_recognition=standard)
+        except (ValueError, ModelBuildError):
+            return None  # the first failure is the one to report
+        result.review_required = True
+        result.auto_approved = False
+        result.warnings.append("Built from the 14 standard teeth only. Check the area behind the last tooth on both sides.")
+        result.diagnostics[:0] = [f"{label} — {error}" for label, error in failures]
+        return result
+
     def run(
         self, source: trimesh.Trimesh, settings: ModelSettings | None = None,
         *, prepared_scan: tuple[trimesh.Trimesh, trimesh.Trimesh] | None = None, tooth_recognition=None,
@@ -2524,7 +2586,7 @@ class DentalModelPipeline:
             from dental_model_builder.tooth_based import (
                 ToothTrimCache, finish_tooth_model, recognize_tooth_scan, trim_by_teeth,
             )
-            from experiments.build_trimmed_scan_base import CutBoundaryError, ProjectedSeamError
+            from experiments.build_trimmed_scan_base import CutBoundaryError, ProjectedSeamError, ScanOpeningError
 
             recoverable_cut_errors = (ProjectedSeamError, CutBoundaryError)
             candidates = deque([(settings, True, None)])
@@ -2532,6 +2594,8 @@ class DentalModelPipeline:
             drafts = deque()
             last_resort = deque()
             seam_margin = None
+            # Closing holes beside a tooth and keeping enclosed areas starts only after every normal attempt failed.
+            rescue = False
             if tooth_recognition is not None:
                 recognition, missing_crowns, coverage_notices = tooth_recognition
             else:
@@ -2583,7 +2647,18 @@ class DentalModelPipeline:
             failures = []
             last_trimmed = None
             located_failure = None
-            while candidates or repairs or drafts or last_resort:
+            normal_attempts = tuple(candidates), tuple(drafts)
+
+            def start_rescue():
+                nonlocal rescue
+                if rescue or not any(isinstance(error, ScanOpeningError) for _, error in failures):
+                    return False
+                rescue = True
+                candidates.extend(normal_attempts[0])
+                drafts.extend(normal_attempts[1])
+                return True
+
+            while candidates or repairs or drafts or last_resort or start_rescue():
                 strong_repair = not (candidates or repairs or drafts)
                 attempt, protect_possible_tooth, local_center = (
                     candidates or repairs or drafts or last_resort
@@ -2597,6 +2672,8 @@ class DentalModelPipeline:
                     label += " review draft"
                 if local_center is not None:
                     label += " strong local seam repair" if strong_repair else " local seam repair"
+                if rescue:
+                    label += " opening repair"
                 if failures:
                     self.progress(f"Trying {label} from saved tooth recognition", 58)
                 attempt_trimmed = None
@@ -2606,10 +2683,14 @@ class DentalModelPipeline:
                         recognition=recognition, missing_crowns=missing_crowns,
                         protect_possible_tooth=protect_possible_tooth, trim_cache=trim_cache,
                         local_seam_center=local_center, strong_seam_repair=strong_repair,
+                        **({"keep_enclosed_areas": True} if rescue else {}),
                     )
                     last_trimmed = trimmed
                     attempt_trimmed = trimmed
-                    final, build_notices = finish_tooth_model(trimmed, protected, attempt, self.progress)
+                    final, build_notices = finish_tooth_model(
+                        trimmed, protected, attempt, self.progress,
+                        **({"close_holes_near_teeth": True} if rescue else {}),
+                    )
                 except (ValueError, ModelBuildError) as exc:
                     failures.append((label, exc))
                     points = getattr(exc, "diagnostic_points", None)
@@ -2629,6 +2710,8 @@ class DentalModelPipeline:
                             else:
                                 repairs.append(repair)
                     continue
+                if rescue:
+                    notices.append("A hole in the scan or an enclosed area beside a tooth was repaired. Check the teeth and gum there.")
                 if strong_repair:
                     notices.append("Loose tissue beside a tooth was trimmed to repair the cut edge. Check the gum there.")
                 elif local_center is not None:
@@ -2648,13 +2731,30 @@ class DentalModelPipeline:
                     )
                 break
             else:
+                standard = self._build_from_standard_recognition(
+                    source, settings, (cleaned, scan_orientation), recognition, missing_crowns, failures,
+                ) if tooth_recognition is None and coverage_notices and not settings.batch_review_exceptions_only else None
+                if standard is not None:
+                    return standard
                 if len(failures) == 1:
                     detail = str(failures[0][1])
                 else:
                     detail = "Automatic cut attempts failed:\n" + "\n".join(f"• {label} — {error}" for label, error in failures)
                 diagnostic, points, reason = located_failure or (last_trimmed, None, None)
-                raise ModelBuildError(detail, diagnostic_mesh=diagnostic, diagnostic_points=points,
-                                      diagnostic_reason=reason) from failures[0][1]
+                if diagnostic is None:
+                    # No cut was completed: mark the loose area on the prepared scan itself.
+                    for label, error in failures:
+                        points = getattr(error, "diagnostic_points", None)
+                        if points is not None:
+                            diagnostic, reason = scan_orientation.copy(), f"{label} — {error}"
+                            diagnostic.apply_scale(settings.model_scale_percent / 100)
+                            diagnostic.metadata["diagnostic_source_transform"] = np.diag(
+                                [settings.model_scale_percent / 100] * 3 + [1.0])
+                            break
+                failure = ModelBuildError(detail, diagnostic_mesh=diagnostic, diagnostic_points=points,
+                                          diagnostic_reason=reason)
+                failure.diagnostic_tooth = _nearest_tooth(recognition, diagnostic, points)
+                raise failure from failures[0][1]
             result.stages["Oriented"] = oriented
             apply_smart_cleanup(trimmed)
             result.stages["Trimmed"] = trimmed
@@ -2672,8 +2772,11 @@ class DentalModelPipeline:
                 result.margin_edit_source_hash = hash(source)
                 result.margin_edit_prepared = cleaned, scan_orientation
                 result.margin_edit_cache = trim_cache
+            hidden_fragments = cleaned.metadata.get("hidden_fragments_removed", 0)
+            if hidden_fragments:
+                notices.append("A loose scan fragment behind the surface was removed. Check the teeth and gum there.")
             result.review_required = bool(
-                failures or trimmed.metadata.get("automatic_trim_review_required")
+                failures or hidden_fragments or trimmed.metadata.get("automatic_trim_review_required")
                 or final.metadata.get("scan_openings_for_review")
             )
             final = self._engrave_result(final, settings, result, protected_surface=protected)
@@ -2695,6 +2798,10 @@ class DentalModelPipeline:
                     not protect_possible_tooth or trim_cache.suspect is None or not trim_cache.suspect.any()
                 ):
                     exceptions.append("a possible unlabeled tooth could not be protected by the cut")
+                if rescue:
+                    exceptions.append("a scan hole or an enclosed area beside a tooth was repaired")
+                if hidden_fragments:
+                    exceptions.append("a loose scan fragment behind the surface was removed")
                 if strong_repair:
                     exceptions.append("loose tissue beside a tooth was trimmed to complete the cut")
                 if not final.is_volume or result.report.components != 1:
@@ -2706,8 +2813,8 @@ class DentalModelPipeline:
                 else:
                     result.warnings.append("Batch automatically approved after validating the cut and printable mesh.")
             elif getattr(settings, "auto_approve_verified_cut", False) and not settings.engrave_name:
-                uncertain = (missing_crowns is not None or not protect_possible_tooth or strong_repair
-                             or trim_cache.hard_review or trim_cache.supported_crowns < 6
+                uncertain = (missing_crowns is not None or not protect_possible_tooth or strong_repair or rescue
+                             or hidden_fragments or trim_cache.hard_review or trim_cache.supported_crowns < 6
                              or bool(final.metadata.get("scan_openings_for_review")))
                 report = result.report
                 flagged = trim_cache.flagged_gum_vertices

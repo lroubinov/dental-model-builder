@@ -161,6 +161,68 @@ def test_selection_dock_follows_marked_faces(tmp_path, monkeypatch):
     window.close()
 
 
+@pytest.mark.parametrize("printable", [False, True])
+def test_fill_is_always_first_in_the_tools_strip_and_needs_no_marking(tmp_path, monkeypatch, printable):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
+    monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    ini = str(tmp_path / "fill.ini")
+    monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(ini, QSettings.Format.IniFormat))
+    monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    # An icon order saved before Fill was in the strip, with the marking tools at the far end.
+    keys = [b.property("tool_key") for _, b in window._tool_items() if b is not window.fill_hole_button]
+    window.settings_store.setValue("tool_order", keys[::-1])
+    window.close()
+
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    window.resize(1100, 480)
+    window.show()
+    fill = window.fill_hole_button
+    assert window._tool_buttons()[0][1] is fill
+    mesh = trimesh.creation.icosphere(subdivisions=3, radius=5)
+    opened = trimesh.Trimesh(mesh.vertices, mesh.faces[4:], process=False)
+    offered = []
+
+    def run_dialog(dialog):
+        offered.append(dialog.findChild(gui.QListWidget).count())
+        return gui.QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(gui.QDialog, "exec", run_dialog)
+    for shown, openings in ((mesh, 0), (opened, 1)):
+        window.source_mesh = shown
+        window._initialize_manual_edit(shown)
+        if printable:
+            window.result = gui.PipelineResult(stages={"Printable model": shown}, report=gui.MeshReport.from_mesh(shown))
+        window._display_mesh(shown, "Printable model" if printable else "Loaded scan")
+        app.processEvents()
+        assert not window.pending_face_mask.any()
+        assert fill.isEnabled() and not fill.visibleRegion().isEmpty()
+        offered.clear()
+        fill.click()
+        assert offered == [openings][:openings]
+    window._set_busy(True)
+    assert fill.isVisible() and not fill.isEnabled()
+    window._set_busy(False)
+
+    # Marking an area brings the panel with all its actions, also from behind another panel's tab.
+    if printable:
+        window._set_edit_tool("lasso")
+    window._mark_faces(np.arange(3), "Lasso")
+    assert all(button.isVisible() for button in window._selection_buttons.values())
+    window._clear_pending_selection()
+    assert not window._selection_dock.isVisible() and fill.isVisible()
+    window.tabifyDockWidget(window.mesh_tools_strip, window._selection_dock)
+    window.mesh_tools_strip.raise_()
+    window._mark_faces(np.arange(3), "Lasso")
+    app.processEvents()
+    assert not window._selection_buttons["delete"].visibleRegion().isEmpty()
+    window._clear_pending_selection()
+    window.close()
+
+
 def test_panel_snaps_to_edges_and_remembers_position(tmp_path, monkeypatch):
     from PySide6.QtCore import QPoint, QRect
 
@@ -236,9 +298,10 @@ def test_main_panels_dock_to_any_edge_and_are_remembered(tmp_path, monkeypatch):
     area = QtCore.DockWidgetArea
     assert window.dockWidgetArea(window.mesh_tools_strip) == area.RightDockWidgetArea
     assert window.dockWidgetArea(window._settings_dock) == area.LeftDockWidgetArea
-    # Delete, Delete & fill and Fill are no longer permanent tools.
-    for button in (window.delete_only_button, window.apply_lasso_button, window.fill_hole_button):
+    # Delete and Delete & fill are not permanent tools. Fill is.
+    for button in (window.delete_only_button, window.apply_lasso_button):
         assert not window._tools_scroll.isAncestorOf(button)
+    assert window._tools_scroll.isAncestorOf(window.fill_hole_button) and not window.fill_hole_button.isHidden()
     window.addDockWidget(area.TopDockWidgetArea, window.mesh_tools_strip)
     window.addDockWidget(area.RightDockWidgetArea, window._settings_dock)
     app.processEvents()
@@ -554,6 +617,41 @@ def test_export_saves_a_model_without_a_catalog_patient_name(tmp_path, monkeypat
     window._display_mesh(mesh, "Printable model")
     window.export_stl()
     assert target.exists()
+    monkeypatch.setattr(gui.MainWindow, "_confirm_document_change", lambda self, proceed, *a, **k: proceed())
+    window.close()
+
+
+def test_menu_export_marks_the_batch_model_as_exported(tmp_path, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(_vtk, "vtkRenderWindow", vtkGenericOpenGLRenderWindow)
+    monkeypatch.setattr(gui, "QtInteractor", OffscreenViewport)
+    monkeypatch.setattr(gui, "QSettings", lambda *args: QSettings(str(tmp_path / "b.ini"), QSettings.Format.IniFormat))
+    monkeypatch.setattr(gui.MainWindow, "_expire_batch_reports", lambda self: None)
+    target = tmp_path / "out.stl"
+    monkeypatch.setattr(gui.QFileDialog, "getSaveFileName", lambda *a, **k: (str(target), ""))
+    monkeypatch.setattr(gui.QMessageBox, "information", lambda *a, **k: None)
+    window = gui.MainWindow()
+    window.watch_timer.stop()
+    mesh = trimesh.creation.icosphere(subdivisions=3, radius=5)
+    mesh.metadata["model_type"] = "Full Base"
+    mesh.metadata["jaw"] = "upper"
+    window.source_mesh = mesh
+    window.result = gui.PipelineResult(stages={"Printable model": mesh}, report=gui.MeshReport.from_mesh(mesh))
+    window._display_mesh(mesh, "Printable model")
+    saved = []
+    run = SimpleNamespace(lock=threading.RLock(), save_report=lambda: saved.append(True), export_directory=tmp_path,
+                          folder=tmp_path / "run", items=[])
+    item = SimpleNamespace(exported=None, source=str(tmp_path / "scan.stl"), review=False, error=None, artifact="a.stl")
+    run.items.append(item)
+    run.browsable_items = run.items
+    window.active_batch_review = (run, item)
+    window.export_stl()
+    assert item.exported == str(target)
+    assert saved
+    window.active_batch_review = None
     monkeypatch.setattr(gui.MainWindow, "_confirm_document_change", lambda self, proceed, *a, **k: proceed())
     window.close()
 

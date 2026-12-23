@@ -118,6 +118,7 @@ def save_failure_case(item, run_folder=None, settings=None, *, root=None, reason
             "notes": list(getattr(item, "notes", []) or []), "retry_outcomes": list(getattr(item, "diagnostics", []) or []),
             "failure_location_reason": getattr(item, "failure_location_reason", None),
             "failure_points": getattr(item, "failure_points", []) or [],
+            "failure_tooth": getattr(item, "failure_tooth", None),
             "elapsed_seconds": getattr(item, "elapsed_seconds", None), "stage_seconds": list(getattr(item, "steps", []) or []),
             "settings": _settings_summary(settings), "files": files, **details,
         }
